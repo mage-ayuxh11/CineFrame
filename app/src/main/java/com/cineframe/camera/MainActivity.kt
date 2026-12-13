@@ -86,6 +86,8 @@ import com.cineframe.camera.render.AssistOverlayMode
 import com.cineframe.camera.render.CameraGLSurfaceView
 import com.cineframe.camera.render.RgbHistogram
 import com.cineframe.camera.storage.SavedPhoto
+import com.cineframe.camera.ui.PostCaptureFrameSheet
+import com.cineframe.camera.ui.PostCapturePreviewPill
 import kotlinx.coroutines.delay
 import java.io.File
 import java.io.FileOutputStream
@@ -239,6 +241,9 @@ private fun LiveCameraScreen(
 
     var camState by remember { mutableStateOf(ActiveCameraState(cameraId = defaultLensId)) }
     var lastSavedPhoto by remember { mutableStateOf<SavedPhoto?>(null) }
+    var showPostCapturePill by remember { mutableStateOf(false) }
+    var showFrameSheet by remember { mutableStateOf(false) }
+    var frameSheetInitialPhoto by remember { mutableStateOf<SavedPhoto?>(null) }
     var toastMessage by remember { mutableStateOf<String?>(null) }
     var shutterFlash by remember { mutableStateOf(false) }
     var focusPoint by remember { mutableStateOf<Offset?>(null) }
@@ -286,6 +291,7 @@ private fun LiveCameraScreen(
             onPhotoSaved = { saved, lookName ->
                 activity.runOnUiThread {
                     lastSavedPhoto = saved
+                    showPostCapturePill = true
                     val msTag = if (saved.processingMs > 0) " • ${saved.processingMs}ms" else ""
                     toastMessage = "$lookName$msTag • ${saved.sizeKb} KB"
                 }
@@ -298,7 +304,6 @@ private fun LiveCameraScreen(
 
     val latestGrade by rememberUpdatedState(activeGrade)
     val latestCubeLut by rememberUpdatedState(activeCubeLut)
-    val latestFrameStyle by rememberUpdatedState(frameStyle)
 
     val sceneryAnalyzer = remember(activity) {
         SmartSceneryAnalyzer(
@@ -313,7 +318,7 @@ private fun LiveCameraScreen(
                     controller.capturePhoto(
                         grade = latestGrade,
                         cubeLut = latestCubeLut,
-                        frameStyle = latestFrameStyle
+                        frameStyle = FrameExportStyle.OFF
                     )
                 }
             }
@@ -363,6 +368,7 @@ private fun LiveCameraScreen(
         camState.status,
         showTuneDrawer,
         showProfiler,
+        showFrameSheet,
         sceneryAnalyzer
     ) {
         val isFocusing = focusPoint != null && !camState.aeAfLocked
@@ -371,6 +377,7 @@ private fun LiveCameraScreen(
             camState.isMerging ||
             showTuneDrawer ||
             showProfiler ||
+            showFrameSheet ||
             camState.status != "LIVE"
         sceneryAnalyzer.setCaptureBlocked(blocked)
     }
@@ -811,6 +818,22 @@ private fun LiveCameraScreen(
                     }
                 }
 
+                // Post-Capture Preview Pill (tapping opens PostCaptureFrameSheet; never blocks next shot)
+                if (showPostCapturePill && lastSavedPhoto != null && !showFrameSheet) {
+                    PostCapturePreviewPill(
+                        photo = lastSavedPhoto!!,
+                        onOpenSheet = {
+                            frameSheetInitialPhoto = lastSavedPhoto
+                            showFrameSheet = true
+                        },
+                        onDismiss = { showPostCapturePill = false },
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .statusBarsPadding()
+                            .padding(top = 60.dp, start = 16.dp)
+                    )
+                }
+
                 // Live Graded Preview RGB Histogram (only while visible)
                 if (showHistogram && liveHistogram != null) {
                     RgbHistogramOverlay(
@@ -1188,18 +1211,9 @@ private fun LiveCameraScreen(
                                     if (lastSavedPhoto != null) Color(0xFFFFB300) else Color(0x55FFFFFF),
                                     CircleShape
                                 )
-                                .clickable(enabled = lastSavedPhoto != null) {
-                                    lastSavedPhoto?.let { saved ->
-                                        val intent = Intent(Intent.ACTION_VIEW).apply {
-                                            setDataAndType(saved.uri, "image/jpeg")
-                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                        }
-                                        try {
-                                            activity.startActivity(intent)
-                                        } catch (_: Exception) {
-                                            toastMessage = "Saved in DCIM/CineFrame"
-                                        }
-                                    }
+                                .clickable {
+                                    frameSheetInitialPhoto = lastSavedPhoto
+                                    showFrameSheet = true
                                 },
                             contentAlignment = Alignment.Center
                         ) {
@@ -1212,7 +1226,7 @@ private fun LiveCameraScreen(
                             } else {
                                 Text(
                                     text = if (lastSavedPhoto != null) "VIEW" else "PIC",
-                                    color = if (lastSavedPhoto != null) Color(0xFFFFB300) else Color(0xFF70707A),
+                                    color = if (lastSavedPhoto != null) Color(0xFFFFB300) else Color(0xFFD0D0DA),
                                     fontFamily = FontFamily.Monospace,
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 10.sp
@@ -1263,7 +1277,7 @@ private fun LiveCameraScreen(
                                         controller.capturePhoto(
                                             grade = activeGrade,
                                             cubeLut = activeCubeLut,
-                                            frameStyle = frameStyle
+                                            frameStyle = FrameExportStyle.OFF
                                         )
                                     },
                                 contentAlignment = Alignment.Center
@@ -1302,6 +1316,17 @@ private fun LiveCameraScreen(
                     }
                 }
             }
+        }
+
+        if (showFrameSheet) {
+            PostCaptureFrameSheet(
+                initialPhoto = frameSheetInitialPhoto,
+                initialStyle = frameStyle,
+                onExported = { exported ->
+                    toastMessage = "Exported ${exported.fileName} (${exported.sizeKb} KB)"
+                },
+                onClose = { showFrameSheet = false }
+            )
         }
 
         if (showProfiler) {

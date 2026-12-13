@@ -3,6 +3,7 @@ package com.cineframe.camera.processing
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.net.Uri
 import android.os.SystemClock
 import androidx.exifinterface.media.ExifInterface
 import com.cineframe.camera.storage.MediaStoreSaver
@@ -169,14 +170,14 @@ object ColorGradeEngine {
         jpegBytes: ByteArray,
         grade: ColorGradeParams,
         cubeLut: CubeLutData?,
-        frameStyle: FrameExportStyle
+        @Suppress("UNUSED_PARAMETER") frameStyle: FrameExportStyle = FrameExportStyle.OFF
     ): SavedPhoto {
         val startMs = SystemClock.uptimeMillis()
         val needsPixelGrade = !grade.isIdentity() || cubeLut != null
-        val needsFrame = frameStyle != FrameExportStyle.OFF
+        val lookLabel = cubeLut?.name ?: grade.name
 
-        if (!needsPixelGrade && !needsFrame) {
-            val saved = MediaStoreSaver.saveJpeg(context, jpegBytes)
+        if (!needsPixelGrade) {
+            val saved = MediaStoreSaver.saveJpeg(context, jpegBytes, lookName = lookLabel)
             val ms = (SystemClock.uptimeMillis() - startMs).coerceAtLeast(1L)
             return saved.copy(processingMs = ms)
         }
@@ -192,41 +193,23 @@ object ColorGradeEngine {
             inPreferredConfig = Bitmap.Config.ARGB_8888
         }
         val bitmap = BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size, opts)
-            ?: return MediaStoreSaver.saveJpeg(context, jpegBytes)
+            ?: return MediaStoreSaver.saveJpeg(context, jpegBytes, lookName = lookLabel)
 
-        if (needsPixelGrade) {
-            applyGradeAndLutInPlace(bitmap, grade, cubeLut)
-        }
-
-        val lookLabel = cubeLut?.name ?: grade.name
-        val finalBitmap = if (needsFrame) {
-            InstaFrameComposer.compose(bitmap, srcExif, frameStyle, lookLabel).also {
-                if (it !== bitmap && !bitmap.isRecycled) bitmap.recycle()
-            }
-        } else {
-            bitmap
-        }
+        applyGradeAndLutInPlace(bitmap, grade, cubeLut)
 
         val tempFile = File(context.cacheDir, "cf_out_${System.nanoTime()}.jpg")
         try {
             FileOutputStream(tempFile).use { fos ->
-                finalBitmap.compress(Bitmap.CompressFormat.JPEG, 96, fos)
+                bitmap.compress(Bitmap.CompressFormat.JPEG, 97, fos)
                 fos.flush()
             }
-            finalBitmap.recycle()
+            bitmap.recycle()
 
             try {
                 if (srcExif != null) {
                     val dstExif = ExifInterface(tempFile)
                     for (tag in EXIF_TAGS) {
-                        if (needsFrame && tag == ExifInterface.TAG_ORIENTATION) continue
                         srcExif.getAttribute(tag)?.let { dstExif.setAttribute(tag, it) }
-                    }
-                    if (needsFrame) {
-                        dstExif.setAttribute(
-                            ExifInterface.TAG_ORIENTATION,
-                            ExifInterface.ORIENTATION_NORMAL.toString()
-                        )
                     }
                     dstExif.setAttribute(ExifInterface.TAG_SOFTWARE, "CineFrame • $lookLabel")
                     dstExif.saveAttributes()
@@ -236,29 +219,29 @@ object ColorGradeEngine {
 
             val outBytes = tempFile.readBytes()
             val elapsedMs = (SystemClock.uptimeMillis() - startMs).coerceAtLeast(1L)
-            return MediaStoreSaver.saveJpeg(context, outBytes).copy(processingMs = elapsedMs)
+            return MediaStoreSaver.saveJpeg(context, outBytes, lookName = lookLabel)
+                .copy(processingMs = elapsedMs)
         } finally {
-            if (!finalBitmap.isRecycled) finalBitmap.recycle()
+            if (!bitmap.isRecycled) bitmap.recycle()
             tempFile.delete()
         }
     }
 
     /**
      * Grades an already-decoded mutable ARGB_8888 Bitmap (e.g. from native burst merge),
-     * optionally frames it, writes EXIF via populateExif, encodes JPEG, and saves to MediaStore.
+     * writes EXIF via populateExif, encodes clean unframed JPEG, and saves to MediaStore.
      */
     fun gradeAndSaveBitmap(
         context: Context,
         bitmap: Bitmap,
         grade: ColorGradeParams,
         cubeLut: CubeLutData?,
-        frameStyle: FrameExportStyle,
+        @Suppress("UNUSED_PARAMETER") frameStyle: FrameExportStyle = FrameExportStyle.OFF,
         jpegQuality: Int = 97,
         populateExif: ((ExifInterface) -> Unit)? = null
     ): SavedPhoto {
         val startMs = SystemClock.uptimeMillis()
         val needsPixelGrade = !grade.isIdentity() || cubeLut != null
-        val needsFrame = frameStyle != FrameExportStyle.OFF
         val lookLabel = cubeLut?.name ?: grade.name
 
         if (needsPixelGrade) {
@@ -266,80 +249,153 @@ object ColorGradeEngine {
         }
 
         val tempFile = File(context.cacheDir, "cf_bmp_${System.nanoTime()}.jpg")
-        var workingBitmap: Bitmap = bitmap
         try {
-            if (needsFrame && populateExif != null) {
-                // Write source EXIF to temp file first so InstaFrameComposer can render orientation & telemetry
-                FileOutputStream(tempFile).use { fos ->
-                    bitmap.compress(Bitmap.CompressFormat.JPEG, jpegQuality, fos)
-                    fos.flush()
-                }
-                val srcExif = try {
-                    ExifInterface(tempFile).also {
-                        populateExif(it)
-                        it.saveAttributes()
-                    }
-                } catch (_: Exception) {
-                    null
-                }
-                workingBitmap = InstaFrameComposer.compose(bitmap, srcExif, frameStyle, lookLabel).also {
-                    if (it !== bitmap && !bitmap.isRecycled) bitmap.recycle()
-                }
-                FileOutputStream(tempFile).use { fos ->
-                    workingBitmap.compress(Bitmap.CompressFormat.JPEG, jpegQuality, fos)
-                    fos.flush()
-                }
-                workingBitmap.recycle()
-                try {
-                    val dstExif = ExifInterface(tempFile)
-                    if (srcExif != null) {
-                        for (tag in EXIF_TAGS) {
-                            if (tag == ExifInterface.TAG_ORIENTATION) continue
-                            srcExif.getAttribute(tag)?.let { dstExif.setAttribute(tag, it) }
-                        }
-                    }
-                    dstExif.setAttribute(
-                        ExifInterface.TAG_ORIENTATION,
-                        ExifInterface.ORIENTATION_NORMAL.toString()
-                    )
-                    dstExif.setAttribute(ExifInterface.TAG_SOFTWARE, "CineFrame • $lookLabel")
-                    dstExif.saveAttributes()
-                } catch (_: Exception) {
-                }
-            } else {
-                if (needsFrame) {
-                    workingBitmap = InstaFrameComposer.compose(bitmap, null, frameStyle, lookLabel).also {
-                        if (it !== bitmap && !bitmap.isRecycled) bitmap.recycle()
-                    }
-                }
-                FileOutputStream(tempFile).use { fos ->
-                    workingBitmap.compress(Bitmap.CompressFormat.JPEG, jpegQuality, fos)
-                    fos.flush()
-                }
-                workingBitmap.recycle()
-                try {
-                    val dstExif = ExifInterface(tempFile)
-                    populateExif?.invoke(dstExif)
-                    if (needsFrame) {
-                        dstExif.setAttribute(
-                            ExifInterface.TAG_ORIENTATION,
-                            ExifInterface.ORIENTATION_NORMAL.toString()
-                        )
-                    }
-                    dstExif.setAttribute(ExifInterface.TAG_SOFTWARE, "CineFrame • $lookLabel")
-                    dstExif.saveAttributes()
-                } catch (_: Exception) {
-                }
+            FileOutputStream(tempFile).use { fos ->
+                bitmap.compress(Bitmap.CompressFormat.JPEG, jpegQuality, fos)
+                fos.flush()
+            }
+            bitmap.recycle()
+            try {
+                val dstExif = ExifInterface(tempFile)
+                populateExif?.invoke(dstExif)
+                dstExif.setAttribute(ExifInterface.TAG_SOFTWARE, "CineFrame • $lookLabel")
+                dstExif.saveAttributes()
+            } catch (_: Exception) {
             }
 
             val outBytes = tempFile.readBytes()
             val elapsedMs = (SystemClock.uptimeMillis() - startMs).coerceAtLeast(1L)
-            return MediaStoreSaver.saveJpeg(context, outBytes).copy(processingMs = elapsedMs)
+            return MediaStoreSaver.saveJpeg(context, outBytes, lookName = lookLabel)
+                .copy(processingMs = elapsedMs)
         } finally {
-            if (!workingBitmap.isRecycled) workingBitmap.recycle()
             if (!bitmap.isRecycled) bitmap.recycle()
             tempFile.delete()
         }
+    }
+
+    /**
+     * Exports a NEW JPEG from an existing saved photo (Original copy or InstaFrameComposer layout)
+     * preserving EXIF telemetry without modifying or overwriting the original file.
+     */
+    fun exportFramedCopy(
+        context: Context,
+        sourceUri: Uri,
+        style: FrameExportStyle,
+        lookNameOverride: String = ""
+    ): SavedPhoto {
+        val startMs = SystemClock.uptimeMillis()
+        val srcExif = readExif(context, sourceUri)
+        val lookLabel = resolveLookLabel(srcExif, lookNameOverride)
+
+        if (style == FrameExportStyle.OFF) {
+            val rawBytes = context.contentResolver.openInputStream(sourceUri)?.use { it.readBytes() }
+                ?: throw IllegalStateException("Unable to read source photo")
+            val elapsedMs = (SystemClock.uptimeMillis() - startMs).coerceAtLeast(1L)
+            return MediaStoreSaver.saveJpeg(
+                context = context,
+                jpegBytes = rawBytes,
+                suffix = "orig",
+                lookName = lookLabel
+            ).copy(processingMs = elapsedMs)
+        }
+
+        val decodeOpts = BitmapFactory.Options().apply {
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        val srcBitmap = context.contentResolver.openInputStream(sourceUri)?.use { stream ->
+            BitmapFactory.decodeStream(stream, null, decodeOpts)
+        } ?: throw IllegalStateException("Unable to decode source photo")
+
+        var composed: Bitmap? = null
+        val tempFile = File(context.cacheDir, "cf_frm_${System.nanoTime()}.jpg")
+        try {
+            composed = InstaFrameComposer.compose(srcBitmap, srcExif, style, lookLabel)
+            if (composed !== srcBitmap && !srcBitmap.isRecycled) {
+                srcBitmap.recycle()
+            }
+
+            FileOutputStream(tempFile).use { fos ->
+                composed.compress(Bitmap.CompressFormat.JPEG, 97, fos)
+                fos.flush()
+            }
+            composed.recycle()
+
+            try {
+                val dstExif = ExifInterface(tempFile)
+                if (srcExif != null) {
+                    for (tag in EXIF_TAGS) {
+                        if (tag == ExifInterface.TAG_ORIENTATION) continue
+                        srcExif.getAttribute(tag)?.let { dstExif.setAttribute(tag, it) }
+                    }
+                }
+                dstExif.setAttribute(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL.toString()
+                )
+                dstExif.setAttribute(ExifInterface.TAG_SOFTWARE, "CineFrame • $lookLabel")
+                dstExif.saveAttributes()
+            } catch (_: Exception) {
+            }
+
+            val suffix = when (style) {
+                FrameExportStyle.WHITE_4_5 -> "4x5w"
+                FrameExportStyle.DARK_4_5 -> "4x5d"
+                FrameExportStyle.STORY_9_16 -> "9x16"
+                FrameExportStyle.OFF -> "orig"
+            }
+            val outBytes = tempFile.readBytes()
+            val elapsedMs = (SystemClock.uptimeMillis() - startMs).coerceAtLeast(1L)
+            return MediaStoreSaver.saveJpeg(
+                context = context,
+                jpegBytes = outBytes,
+                suffix = suffix,
+                lookName = lookLabel
+            ).copy(processingMs = elapsedMs)
+        } finally {
+            if (composed != null && !composed.isRecycled) composed.recycle()
+            if (!srcBitmap.isRecycled) srcBitmap.recycle()
+            tempFile.delete()
+        }
+    }
+
+    fun loadScaledBitmapAndExif(
+        context: Context,
+        uri: Uri,
+        maxSide: Int = 1080
+    ): Pair<Bitmap?, ExifInterface?> {
+        val exif = readExif(context, uri)
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        context.contentResolver.openInputStream(uri)?.use { stream ->
+            BitmapFactory.decodeStream(stream, null, bounds)
+        }
+        val longest = max(bounds.outWidth, bounds.outHeight)
+        var sample = 1
+        while (longest / sample > maxSide * 2) {
+            sample *= 2
+        }
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        val bmp = context.contentResolver.openInputStream(uri)?.use { stream ->
+            BitmapFactory.decodeStream(stream, null, opts)
+        }
+        return bmp to exif
+    }
+
+    fun readExif(context: Context, uri: Uri): ExifInterface? {
+        return try {
+            context.contentResolver.openInputStream(uri)?.use { ExifInterface(it) }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun resolveLookLabel(exif: ExifInterface?, overrideLabel: String = ""): String {
+        if (overrideLabel.isNotBlank()) return overrideLabel.substringBefore(" (").trim()
+        val sw = exif?.getAttribute(ExifInterface.TAG_SOFTWARE).orEmpty()
+        val parsed = sw.substringAfter("CineFrame • ", "").trim()
+        return parsed.ifBlank { "NATURAL" }
     }
 
     private fun applyGradeAndLutInPlace(bitmap: Bitmap, grade: ColorGradeParams, cubeLut: CubeLutData?) {

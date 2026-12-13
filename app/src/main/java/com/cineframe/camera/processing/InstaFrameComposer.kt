@@ -148,7 +148,7 @@ object InstaFrameComposer {
         return out
     }
 
-    private fun buildExifTelemetry(exif: ExifInterface?): String {
+    fun buildExifTelemetry(exif: ExifInterface?): String {
         if (exif == null) return ""
         val parts = mutableListOf<String>()
 

@@ -1170,10 +1170,15 @@ class Camera2Controller(
                     }
                     val gradeToApply = pendingGrade
                     val lutToApply = pendingCubeLut
-                    val frameToApply = pendingFrameStyle
                     ioExecutor.execute {
                         try {
-                            val saved = ColorGradeEngine.gradeAndSave(context, bytes, gradeToApply, lutToApply, frameToApply)
+                            val saved = ColorGradeEngine.gradeAndSave(
+                                context,
+                                bytes,
+                                gradeToApply,
+                                lutToApply,
+                                FrameExportStyle.OFF
+                            )
                             val label = lutToApply?.name ?: gradeToApply.name
                             onPhotoSaved(saved, label)
                         } catch (e: Exception) {
@@ -1430,7 +1435,7 @@ class Camera2Controller(
                             bitmap = merged.bitmap,
                             grade = burst.grade,
                             cubeLut = burst.cubeLut,
-                            frameStyle = burst.frameStyle,
+                            frameStyle = FrameExportStyle.OFF,
                             jpegQuality = 97,
                             populateExif = { exif ->
                                 populateExifFromCaptureResult(exif, refResult, burst)
@@ -1485,7 +1490,7 @@ class Camera2Controller(
                     jpegBytes = jpegBytes,
                     grade = burst.grade,
                     cubeLut = burst.cubeLut,
-                    frameStyle = burst.frameStyle
+                    frameStyle = FrameExportStyle.OFF
                 )
                 val tag = if (fallbackSingle) "$baseLabel (1/$frameCount)" else "$baseLabel (ref#$refIdx)"
                 Log.i(BURST_TAG, "burst#${burst.burstId} fallback saved ${saved.fileName} (${saved.sizeKb}KB) refIdx=$refIdx")
