@@ -8,5 +8,6 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 add_library(
     cineframe_native
     SHARED
+    burst_merge_core.cpp
     burst_merge_jni.cpp
 )
