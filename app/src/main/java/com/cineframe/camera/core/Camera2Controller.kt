@@ -5,31 +5,44 @@ import android.content.Context
 import android.graphics.ImageFormat
 import android.graphics.Rect
 import android.graphics.SurfaceTexture
+import android.graphics.YuvImage
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
+import android.hardware.camera2.CaptureFailure
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
+import android.media.Image
 import android.media.ImageReader
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
+import android.util.Log
 import android.util.Range
 import android.util.Size
 import android.view.Surface
+import androidx.exifinterface.media.ExifInterface
 import com.cineframe.camera.processing.ColorGradeEngine
 import com.cineframe.camera.processing.ColorGradeParams
 import com.cineframe.camera.processing.CubeLutData
 import com.cineframe.camera.processing.FrameExportStyle
 import com.cineframe.camera.storage.SavedPhoto
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 import kotlin.math.pow
 import kotlin.math.roundToInt
@@ -78,8 +91,80 @@ data class ActiveCameraState(
     val lastSwitchMs: Long = 0L,
     val isHighResActive: Boolean = false,
     val isCapturing: Boolean = false,
+    val isMerging: Boolean = false,
     val status: String = "Initializing..."
 )
+
+private class CapturedYuvFrame(
+    val timestampNs: Long,
+    val width: Int,
+    val height: Int,
+    val yBuffer: ByteBuffer,
+    val uBuffer: ByteBuffer,
+    val vBuffer: ByteBuffer
+)
+
+private class MatchedYuvFrame(
+    val frame: CapturedYuvFrame,
+    val result: TotalCaptureResult?
+)
+
+private class BurstCaptureSession(
+    val burstId: Int,
+    val cameraId: String,
+    val facing: String,
+    val characteristics: CameraCharacteristics,
+    val userEvIndex: Int,
+    val burstEvIndex: Int,
+    val userAeLocked: Boolean,
+    val userWbLocked: Boolean,
+    val preBurstIso: Int?,
+    val preBurstExpNs: Long?,
+    val isLowLight: Boolean,
+    val jpegOrientation: Int,
+    val zoomRatio: Float,
+    val isUltraWide: Boolean,
+    val grade: ColorGradeParams,
+    val cubeLut: CubeLutData?,
+    val frameStyle: FrameExportStyle,
+    val debugSaveFrames: Boolean,
+    val expectedCount: Int = 6
+) {
+    val imagesByTimestamp = LinkedHashMap<Long, CapturedYuvFrame>()
+    val resultsByTimestamp = LinkedHashMap<Long, TotalCaptureResult>()
+    val matchedFrames = ArrayList<MatchedYuvFrame>(expectedCount)
+    var failedResultCount: Int = 0
+    var exposureLogged: Boolean = false
+    var previewRestored: Boolean = false
+    var finalized: Boolean = false
+
+    fun onImage(frame: CapturedYuvFrame) {
+        if (finalized) return
+        val res = resultsByTimestamp.remove(frame.timestampNs)
+        if (res != null) {
+            matchedFrames.add(MatchedYuvFrame(frame, res))
+        } else {
+            imagesByTimestamp[frame.timestampNs] = frame
+        }
+    }
+
+    fun onResult(result: TotalCaptureResult) {
+        if (finalized) return
+        val ts = result.get(CaptureResult.SENSOR_TIMESTAMP)
+        if (ts == null) {
+            failedResultCount++
+            return
+        }
+        val img = imagesByTimestamp.remove(ts)
+        if (img != null) {
+            matchedFrames.add(MatchedYuvFrame(img, result))
+        } else {
+            resultsByTimestamp[ts] = result
+        }
+    }
+
+    fun isComplete(): Boolean = matchedFrames.size + failedResultCount >= expectedCount
+}
 
 private enum class DeviceLifecycle {
     CLOSED,
@@ -108,6 +193,7 @@ class Camera2Controller(
 
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
     private val ioExecutor = Executors.newSingleThreadExecutor()
+    private val pendingMergeJobs = AtomicInteger(0)
 
     private var bgThread: HandlerThread? = null
     private var bgHandler: Handler? = null
@@ -138,10 +224,17 @@ class Camera2Controller(
     private var aeAfLocked: Boolean = false
     private var proConfig: ProCaptureConfig = ProCaptureConfig()
     @Volatile private var deviceRotationDegrees: Int = 0
+    @Volatile private var debugSaveBurstFrames: Boolean = false
     private var activePreviewSize: Size = Size(1440, 1080)
     private var activeCaptureSize: Size = Size(4080, 3060)
+    private var stdCaptureSize: Size = Size(4080, 3060)
+    private var activeSessionFormat: Int = ImageFormat.JPEG
+    private var useJpegFallbackSession: Boolean = false
     private var activeHighResSize: Size? = null
     private var activeNeedsMaxPixelMode: Boolean = false
+
+    private var lastPreviewIso: Int? = null
+    private var lastPreviewExposureNs: Long? = null
 
     private var isCapturing: Boolean = false
     private var stillFiredForCurrentShot: Boolean = false
@@ -149,11 +242,37 @@ class Camera2Controller(
     private var pendingCubeLut: CubeLutData? = null
     private var pendingFrameStyle: FrameExportStyle = FrameExportStyle.OFF
     private var precaptureTimeoutRunnable: Runnable? = null
+    private var burstTimeoutRunnable: Runnable? = null
+    private var activeBurst: BurstCaptureSession? = null
+    private var nextBurstId: Int = 0
 
     private var activeZoomRunnable: Runnable? = null
     private var focusResetRunnable: Runnable? = null
     private var pendingPinchZoom: Float? = null
     private var pinchFlushScheduled: Boolean = false
+
+    private val repeatingPreviewCallback = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(
+            session: CameraCaptureSession,
+            request: CaptureRequest,
+            result: TotalCaptureResult
+        ) {
+            lastPreviewIso = result.get(CaptureResult.SENSOR_SENSITIVITY)
+            lastPreviewExposureNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+        }
+    }
+
+    fun setDebugSaveBurstFrames(enabled: Boolean) {
+        debugSaveBurstFrames = enabled
+    }
+
+    private fun isDebugBurstDumpEnabled(): Boolean {
+        if (debugSaveBurstFrames) return true
+        val extFlag = context.getExternalFilesDir(null)?.let { File(it, "debug_save_burst").exists() } == true
+        if (extFlag) return true
+        return context.getSharedPreferences("cineframe_debug", Context.MODE_PRIVATE)
+            .getBoolean("save_yuv_burst", false)
+    }
 
     fun setDeviceOrientation(degrees: Int) {
         deviceRotationDegrees = ((degrees % 360) + 360) % 360
@@ -166,14 +285,14 @@ class Camera2Controller(
         }
         handler.post {
             proConfig = config
-            if (lifecycle != DeviceLifecycle.OPEN) return@post
+            if (lifecycle != DeviceLifecycle.OPEN || isCapturing) return@post
             val session = captureSession ?: return@post
             val builder = previewBuilder ?: return@post
             val chars = currentCharacteristics ?: return@post
             applyQualityControls(builder, chars, isStillCapture = false)
             builder.set(CaptureRequest.CONTROL_AE_LOCK, aeAfLocked)
             try {
-                session.setRepeatingRequest(builder.build(), null, handler)
+                session.setRepeatingRequest(builder.build(), repeatingPreviewCallback, handler)
                 emitState("LIVE")
             } catch (_: Exception) {
             }
@@ -231,14 +350,14 @@ class Camera2Controller(
     fun setExposureCompensation(evIndex: Int) {
         val handler = bgHandler ?: return
         handler.post {
-            if (lifecycle != DeviceLifecycle.OPEN) return@post
+            if (lifecycle != DeviceLifecycle.OPEN || isCapturing) return@post
             val session = captureSession ?: return@post
             val builder = previewBuilder ?: return@post
             val clamped = evIndex.coerceIn(evMin, evMax)
             currentEvIndex = clamped
             builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, clamped)
             try {
-                session.setRepeatingRequest(builder.build(), null, handler)
+                session.setRepeatingRequest(builder.build(), repeatingPreviewCallback, handler)
                 emitState("LIVE")
             } catch (_: Exception) {
             }
@@ -334,7 +453,7 @@ class Camera2Controller(
     fun tapToFocus(normX: Float, normY: Float, lockAeAf: Boolean = false) {
         val handler = bgHandler ?: return
         handler.post {
-            if (lifecycle != DeviceLifecycle.OPEN) return@post
+            if (lifecycle != DeviceLifecycle.OPEN || isCapturing) return@post
             val session = captureSession ?: return@post
             val builder = previewBuilder ?: return@post
             val chars = currentCharacteristics ?: return@post
@@ -389,12 +508,12 @@ class Camera2Controller(
                     session.capture(builder.build(), null, handler)
                     builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
                 }
-                session.setRepeatingRequest(builder.build(), null, handler)
+                session.setRepeatingRequest(builder.build(), repeatingPreviewCallback, handler)
                 emitState("LIVE")
 
                 if (!lockAeAf) {
                     val reset = Runnable {
-                        if (lifecycle != DeviceLifecycle.OPEN || aeAfLocked) return@Runnable
+                        if (lifecycle != DeviceLifecycle.OPEN || aeAfLocked || isCapturing) return@Runnable
                         val s = captureSession ?: return@Runnable
                         val b = previewBuilder ?: return@Runnable
                         if (CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE in afModes) {
@@ -403,7 +522,7 @@ class Camera2Controller(
                         if (maxAfRegions > 0) b.set(CaptureRequest.CONTROL_AF_REGIONS, null)
                         if (maxAeRegions > 0) b.set(CaptureRequest.CONTROL_AE_REGIONS, null)
                         try {
-                            s.setRepeatingRequest(b.build(), null, handler)
+                            s.setRepeatingRequest(b.build(), repeatingPreviewCallback, handler)
                         } catch (_: Exception) {
                         }
                     }
@@ -434,7 +553,7 @@ class Camera2Controller(
             if (maxAfRegions > 0) builder.set(CaptureRequest.CONTROL_AF_REGIONS, null)
             if (maxAeRegions > 0) builder.set(CaptureRequest.CONTROL_AE_REGIONS, null)
             try {
-                session.setRepeatingRequest(builder.build(), null, handler)
+                session.setRepeatingRequest(builder.build(), repeatingPreviewCallback, handler)
                 emitState("LIVE")
             } catch (_: Exception) {
             }
@@ -447,6 +566,7 @@ class Camera2Controller(
             if (lifecycle != DeviceLifecycle.OPEN || isCapturing) return@post
             val session = captureSession ?: return@post
             val builder = previewBuilder ?: return@post
+            val chars = currentCharacteristics ?: return@post
 
             isCapturing = true
             stillFiredForCurrentShot = false
@@ -454,6 +574,11 @@ class Camera2Controller(
             pendingCubeLut = cubeLut
             pendingFrameStyle = frameStyle
             emitState("CAPTURING")
+
+            if (activeSessionFormat == ImageFormat.YUV_420_888) {
+                startYuvBurstSequence(session, builder, chars, grade, cubeLut, frameStyle, handler)
+                return@post
+            }
 
             if (aeAfLocked) {
                 fireStillCaptureInternal()
@@ -503,6 +628,280 @@ class Camera2Controller(
                 fireStillCaptureInternal()
             }
         }
+    }
+
+    private fun startYuvBurstSequence(
+        session: CameraCaptureSession,
+        builder: CaptureRequest.Builder,
+        chars: CameraCharacteristics,
+        grade: ColorGradeParams,
+        cubeLut: CubeLutData?,
+        frameStyle: FrameExportStyle,
+        handler: Handler
+    ) {
+        val userEv = currentEvIndex
+        val userAeLock = aeAfLocked
+        val userWbLock = proConfig.wbLocked
+        val preIso = lastPreviewIso
+        val preExpNs = lastPreviewExposureNs
+        val isLowLight = !userAeLock &&
+            ((preIso ?: 0) > LOW_LIGHT_ISO_THRESHOLD || (preExpNs ?: 0L) > LOW_LIGHT_EXP_NS_THRESHOLD)
+
+        val burstEv = if (userAeLock) {
+            userEv
+        } else if (isLowLight && evStep > 0f) {
+            val minusOneEv = (-1f / evStep).roundToInt()
+            minOf(userEv, minusOneEv).coerceIn(evMin, evMax)
+        } else {
+            userEv
+        }
+
+        val facing = when (chars.get(CameraCharacteristics.LENS_FACING)) {
+            CameraCharacteristics.LENS_FACING_BACK -> "BACK"
+            CameraCharacteristics.LENS_FACING_FRONT -> "FRONT"
+            else -> "CAM"
+        }
+        val focal35 = computeEquiv35mm(chars)
+        val isUw = facing == "BACK" && focal35 != null && focal35 <= 21
+
+        val burstState = BurstCaptureSession(
+            burstId = ++nextBurstId,
+            cameraId = currentCameraId,
+            facing = facing,
+            characteristics = chars,
+            userEvIndex = userEv,
+            burstEvIndex = burstEv,
+            userAeLocked = userAeLock,
+            userWbLocked = userWbLock,
+            preBurstIso = preIso,
+            preBurstExpNs = preExpNs,
+            isLowLight = isLowLight,
+            jpegOrientation = computeJpegOrientation(chars),
+            zoomRatio = currentZoom,
+            isUltraWide = isUw,
+            grade = grade,
+            cubeLut = cubeLut,
+            frameStyle = frameStyle,
+            debugSaveFrames = isDebugBurstDumpEnabled()
+        )
+
+        Log.i(
+            BURST_TAG,
+            "burst#${burstState.burstId} start cam=$currentCameraId preIso=$preIso preExpMs=${preExpNs?.let { String.format(Locale.US, "%.1f", it / 1_000_000.0) }} lowLight=$isLowLight ev=$userEv->$burstEv aeLocked=$userAeLock"
+        )
+
+        if (userAeLock) {
+            lockAeAwbAndFireBurst(burstState)
+            return
+        }
+
+        try {
+            val evChanged = burstEv != userEv
+            if (evChanged) {
+                builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, burstEv)
+                builder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE)
+                session.setRepeatingRequest(builder.build(), repeatingPreviewCallback, handler)
+            }
+
+            builder.set(
+                CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER,
+                CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_START
+            )
+            val precaptureReq = builder.build()
+            builder.set(
+                CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER,
+                CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE
+            )
+
+            val waitMs = if (evChanged) 550L else 300L
+            val timeout = Runnable {
+                if (isCapturing && !stillFiredForCurrentShot) {
+                    lockAeAwbAndFireBurst(burstState)
+                }
+            }
+            precaptureTimeoutRunnable = timeout
+            handler.postDelayed(timeout, waitMs)
+
+            var settledFrames = 0
+            val minFramesForEv = if (evChanged) 3 else 1
+            session.capture(
+                precaptureReq,
+                object : CameraCaptureSession.CaptureCallback() {
+                    override fun onCaptureCompleted(
+                        session: CameraCaptureSession,
+                        request: CaptureRequest,
+                        result: TotalCaptureResult
+                    ) {
+                        lastPreviewIso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: lastPreviewIso
+                        lastPreviewExposureNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: lastPreviewExposureNs
+                        if (!isCapturing || stillFiredForCurrentShot) return
+
+                        settledFrames++
+                        val aeState = result.get(CaptureResult.CONTROL_AE_STATE)
+                        val converged = aeState == null ||
+                            aeState == CaptureResult.CONTROL_AE_STATE_CONVERGED ||
+                            aeState == CaptureResult.CONTROL_AE_STATE_LOCKED ||
+                            aeState == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED
+                        if (converged && settledFrames >= minFramesForEv) {
+                            lockAeAwbAndFireBurst(burstState)
+                        } else {
+                            // Keep polling AE convergence over repeating preview until converged or timeout
+                            try {
+                                session.capture(builder.build(), this, handler)
+                            } catch (_: Exception) {
+                                lockAeAwbAndFireBurst(burstState)
+                            }
+                        }
+                    }
+                },
+                handler
+            )
+        } catch (_: Exception) {
+            lockAeAwbAndFireBurst(burstState)
+        }
+    }
+
+    private fun lockAeAwbAndFireBurst(burstState: BurstCaptureSession) {
+        val handler = bgHandler ?: return
+        precaptureTimeoutRunnable?.let { handler.removeCallbacks(it) }
+        precaptureTimeoutRunnable = null
+
+        if (stillFiredForCurrentShot) return
+        stillFiredForCurrentShot = true
+
+        val camera = cameraDevice
+        val session = captureSession
+        val reader = imageReader
+        val builder = previewBuilder
+        val chars = currentCharacteristics
+        if (lifecycle != DeviceLifecycle.OPEN || camera == null || session == null || reader == null || builder == null || chars == null) {
+            isCapturing = false
+            emitState("LIVE")
+            return
+        }
+
+        val awbLockAvailable = chars.get(CameraCharacteristics.CONTROL_AWB_LOCK_AVAILABLE) == true
+
+        try {
+            // Lock AE and AWB on preview before sending the 6-frame burst
+            builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, burstState.burstEvIndex)
+            builder.set(CaptureRequest.CONTROL_AE_LOCK, true)
+            if (awbLockAvailable) {
+                builder.set(CaptureRequest.CONTROL_AWB_LOCK, true)
+            }
+            session.setRepeatingRequest(builder.build(), repeatingPreviewCallback, handler)
+
+            val requests = ArrayList<CaptureRequest>(burstState.expectedCount)
+            for (i in 0 until burstState.expectedCount) {
+                val reqBuilder = camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                    addTarget(reader.surface)
+                    set(CaptureRequest.CONTROL_CAPTURE_INTENT, CameraMetadata.CONTROL_CAPTURE_INTENT_STILL_CAPTURE)
+                    applyBurstQualityControls(this, chars)
+                    set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, burstState.burstEvIndex)
+                    set(CaptureRequest.CONTROL_AE_LOCK, true)
+                    if (awbLockAvailable) {
+                        set(CaptureRequest.CONTROL_AWB_LOCK, true)
+                    }
+                    if (chars.get(CameraCharacteristics.LENS_FACING) != CameraCharacteristics.LENS_FACING_FRONT) {
+                        applyZoomToRequest(this, chars, currentZoom)
+                    }
+                }
+                requests.add(reqBuilder.build())
+            }
+
+            activeBurst = burstState
+            val burstTimeout = Runnable {
+                if (activeBurst === burstState && !burstState.finalized) {
+                    finalizeBurst(burstState, timedOut = true)
+                }
+            }
+            burstTimeoutRunnable = burstTimeout
+            handler.postDelayed(burstTimeout, BURST_TIMEOUT_MS)
+
+            session.captureBurst(
+                requests,
+                object : CameraCaptureSession.CaptureCallback() {
+                    override fun onCaptureCompleted(
+                        session: CameraCaptureSession,
+                        request: CaptureRequest,
+                        result: TotalCaptureResult
+                    ) {
+                        if (!burstState.exposureLogged) {
+                            burstState.exposureLogged = true
+                            val bIso = result.get(CaptureResult.SENSOR_SENSITIVITY)
+                            val bExpNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+                            val isoDropped = burstState.preBurstIso != null && bIso != null && bIso < burstState.preBurstIso
+                            val expDropped = burstState.preBurstExpNs != null && bExpNs != null && bExpNs < burstState.preBurstExpNs
+                            Log.i(
+                                BURST_TAG,
+                                "burst#${burstState.burstId} frame0 iso=${burstState.preBurstIso}->$bIso(dropped=$isoDropped) expMs=${burstState.preBurstExpNs?.div(1_000_000.0)?.let { String.format(Locale.US, "%.1f", it) }}->${bExpNs?.div(1_000_000.0)?.let { String.format(Locale.US, "%.1f", it) }}(dropped=$expDropped)"
+                            )
+                        }
+                        burstState.onResult(result)
+                        if (burstState.isComplete() && !burstState.finalized) {
+                            finalizeBurst(burstState, timedOut = false)
+                        }
+                    }
+
+                    override fun onCaptureFailed(
+                        session: CameraCaptureSession,
+                        request: CaptureRequest,
+                        failure: CaptureFailure
+                    ) {
+                        burstState.failedResultCount++
+                        if (burstState.isComplete() && !burstState.finalized) {
+                            finalizeBurst(burstState, timedOut = false)
+                        }
+                    }
+
+                    override fun onCaptureSequenceCompleted(
+                        session: CameraCaptureSession,
+                        sequenceId: Int,
+                        frameNumber: Long
+                    ) {
+                        restorePreviewAfterBurst(burstState)
+                    }
+
+                    override fun onCaptureSequenceAborted(session: CameraCaptureSession, sequenceId: Int) {
+                        restorePreviewAfterBurst(burstState)
+                        if (!burstState.finalized) {
+                            finalizeBurst(burstState, timedOut = true)
+                        }
+                    }
+                },
+                handler
+            )
+        } catch (e: Exception) {
+            restorePreviewAfterBurst(burstState)
+            burstTimeoutRunnable?.let { handler.removeCallbacks(it) }
+            burstTimeoutRunnable = null
+            if (activeBurst === burstState) activeBurst = null
+            Log.e(BURST_TAG, "captureBurst failed: ${e.message}")
+            onCaptureError("Burst capture failed: ${e.message}")
+        }
+    }
+
+    private fun restorePreviewAfterBurst(burstState: BurstCaptureSession) {
+        if (burstState.previewRestored) return
+        burstState.previewRestored = true
+
+        val handler = bgHandler
+        val session = captureSession
+        val builder = previewBuilder
+        val chars = currentCharacteristics
+        if (lifecycle == DeviceLifecycle.OPEN && handler != null && session != null && builder != null && chars != null) {
+            builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, burstState.userEvIndex)
+            builder.set(CaptureRequest.CONTROL_AE_LOCK, burstState.userAeLocked)
+            if (chars.get(CameraCharacteristics.CONTROL_AWB_LOCK_AVAILABLE) == true) {
+                builder.set(CaptureRequest.CONTROL_AWB_LOCK, burstState.userWbLocked)
+            }
+            try {
+                session.setRepeatingRequest(builder.build(), repeatingPreviewCallback, handler)
+            } catch (_: Exception) {
+            }
+        }
+        isCapturing = false
+        emitState("LIVE")
     }
 
     private fun fireStillCaptureInternal() {
@@ -598,13 +997,14 @@ class Camera2Controller(
     }
 
     private fun applyAndSubmitZoom(zoom: Float, forceUiUpdate: Boolean) {
+        if (isCapturing) return
         currentZoom = zoom
         val session = captureSession ?: return
         val builder = previewBuilder ?: return
         val chars = currentCharacteristics ?: return
         applyZoomToRequest(builder, chars, zoom)
         try {
-            session.setRepeatingRequest(builder.build(), null, bgHandler)
+            session.setRepeatingRequest(builder.build(), repeatingPreviewCallback, bgHandler)
             val tenths = (zoom * 10f).roundToInt()
             if (forceUiUpdate || tenths != lastReportedZoomTenths) {
                 lastReportedZoomTenths = tenths
@@ -645,6 +1045,9 @@ class Camera2Controller(
             currentCameraId = req.cameraId
             activeHighResSize = req.highResSize
             activeNeedsMaxPixelMode = req.needsMaxPixelMode
+            useJpegFallbackSession = false
+            lastPreviewIso = null
+            lastPreviewExposureNs = null
             currentEvIndex = 0
             aeAfLocked = false
 
@@ -659,9 +1062,21 @@ class Camera2Controller(
 
             val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
             val jpegSizes = map?.getOutputSizes(ImageFormat.JPEG) ?: emptyArray()
-            val stdCaptureSize = jpegSizes.maxByOrNull { it.width.toLong() * it.height.toLong() }
+            stdCaptureSize = jpegSizes.maxByOrNull { it.width.toLong() * it.height.toLong() }
                 ?: Size(4080, 3060)
-            activeCaptureSize = req.highResSize ?: stdCaptureSize
+
+            val probedYuv = if (req.highResSize == null) {
+                DeviceCapabilityProfiler.getVerifiedYuvSize(req.cameraId)
+            } else {
+                null
+            }
+            if (probedYuv != null) {
+                activeSessionFormat = ImageFormat.YUV_420_888
+                activeCaptureSize = probedYuv
+            } else {
+                activeSessionFormat = ImageFormat.JPEG
+                activeCaptureSize = req.highResSize ?: stdCaptureSize
+            }
 
             val previewSizes = map?.getOutputSizes(SurfaceTexture::class.java) ?: emptyArray()
             val captureRatio = activeCaptureSize.width.toDouble() / activeCaptureSize.height.toDouble()
@@ -733,13 +1148,18 @@ class Camera2Controller(
             previewSurface = surface
 
             imageReader?.close()
+            val maxImgs = if (activeSessionFormat == ImageFormat.YUV_420_888) 8 else 3
             val reader = ImageReader.newInstance(
                 activeCaptureSize.width,
                 activeCaptureSize.height,
-                ImageFormat.JPEG,
-                3
+                activeSessionFormat,
+                maxImgs
             ).apply {
                 setOnImageAvailableListener({ r ->
+                    if (activeSessionFormat == ImageFormat.YUV_420_888) {
+                        onYuvImageAvailable(r)
+                        return@setOnImageAvailableListener
+                    }
                     val image = r.acquireLatestImage() ?: return@setOnImageAvailableListener
                     val bytes = try {
                         val buffer = image.planes[0].buffer
@@ -787,7 +1207,7 @@ class Camera2Controller(
                         captureSession = session
                         lifecycle = DeviceLifecycle.OPEN
                         try {
-                            session.setRepeatingRequest(builder.build(), null, handler)
+                            session.setRepeatingRequest(builder.build(), repeatingPreviewCallback, handler)
                             lastSwitchDurationMs = (SystemClock.uptimeMillis() - currentSwitchStartMs).coerceAtLeast(0L)
                             onNewSessionStarted(generation)
                             emitState("LIVE")
@@ -798,16 +1218,430 @@ class Camera2Controller(
                     }
 
                     override fun onConfigureFailed(session: CameraCaptureSession) {
-                        emitState("Reconfiguring...")
-                        beginCloseCameraInternal()
+                        if (activeSessionFormat == ImageFormat.YUV_420_888 && !useJpegFallbackSession) {
+                            fallbackToJpegSession(camera, chars, generation, "onConfigureFailed")
+                        } else {
+                            emitState("Reconfiguring...")
+                            beginCloseCameraInternal()
+                        }
                     }
                 }
             )
             camera.createCaptureSession(sessionConfig)
         } catch (e: Exception) {
-            emitState("Session error: ${e.message}")
-            beginCloseCameraInternal()
+            if (activeSessionFormat == ImageFormat.YUV_420_888 && !useJpegFallbackSession) {
+                fallbackToJpegSession(camera, chars, generation, e.message ?: "exception")
+            } else {
+                emitState("Session error: ${e.message}")
+                beginCloseCameraInternal()
+            }
         }
+    }
+
+    private fun fallbackToJpegSession(
+        camera: CameraDevice,
+        chars: CameraCharacteristics,
+        generation: Int,
+        reason: String
+    ) {
+        Log.w(BURST_TAG, "YUV session failed ($reason) on cam=$currentCameraId; falling back to JPEG session")
+        useJpegFallbackSession = true
+        activeSessionFormat = ImageFormat.JPEG
+        activeCaptureSize = activeHighResSize ?: stdCaptureSize
+        val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        val previewSizes = map?.getOutputSizes(SurfaceTexture::class.java) ?: emptyArray()
+        val ratio = activeCaptureSize.width.toDouble() / activeCaptureSize.height.toDouble()
+        activePreviewSize = chooseBestPreviewSize(previewSizes, ratio)
+        activeSurfaceTexture?.setDefaultBufferSize(activePreviewSize.width, activePreviewSize.height)
+        val sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+        onPreviewGeometry(activePreviewSize.width, activePreviewSize.height, sensorOrientation)
+        createCaptureSession(camera, chars, generation)
+    }
+
+    private fun onYuvImageAvailable(reader: ImageReader) {
+        val image = try {
+            reader.acquireNextImage()
+        } catch (_: Exception) {
+            null
+        } ?: return
+
+        try {
+            val burst = activeBurst
+            if (burst == null || burst.finalized) return
+
+            val frame = extractTightYuvFrame(image)
+            burst.onImage(frame)
+            if (burst.isComplete() && !burst.finalized) {
+                finalizeBurst(burst, timedOut = false)
+            }
+        } finally {
+            image.close()
+        }
+    }
+
+    private fun extractTightYuvFrame(image: Image): CapturedYuvFrame {
+        val w = image.width
+        val h = image.height
+        val cw = (w + 1) / 2
+        val ch = (h + 1) / 2
+        val yBuf = copyPlaneTight(image.planes[0], w, h)
+        val uBuf = copyPlaneTight(image.planes[1], cw, ch)
+        val vBuf = copyPlaneTight(image.planes[2], cw, ch)
+        return CapturedYuvFrame(
+            timestampNs = image.timestamp,
+            width = w,
+            height = h,
+            yBuffer = yBuf,
+            uBuffer = uBuf,
+            vBuffer = vBuf
+        )
+    }
+
+    private fun copyPlaneTight(plane: Image.Plane, width: Int, height: Int): ByteBuffer {
+        val src = plane.buffer.duplicate()
+        src.clear()
+        val rowStride = plane.rowStride
+        val pixelStride = plane.pixelStride
+        val dst = ByteBuffer.allocateDirect(width * height)
+
+        if (pixelStride == 1 && rowStride == width) {
+            val len = minOf(width * height, src.remaining())
+            src.limit(src.position() + len)
+            dst.put(src)
+            dst.flip()
+            return dst
+        }
+
+        val rowBytes = ByteArray(width)
+        val rowSrcBuf = ByteArray(rowStride)
+        val limit = src.capacity()
+
+        for (r in 0 until height) {
+            val rowOffset = r * rowStride
+            if (rowOffset >= limit) break
+            val available = minOf(rowStride, limit - rowOffset)
+            src.position(rowOffset)
+            if (pixelStride == 1) {
+                val copyLen = minOf(width, available)
+                src.get(rowBytes, 0, copyLen)
+                dst.put(rowBytes, 0, copyLen)
+            } else {
+                src.get(rowSrcBuf, 0, available)
+                var col = 0
+                var sIdx = 0
+                while (col < width && sIdx < available) {
+                    rowBytes[col] = rowSrcBuf[sIdx]
+                    col++
+                    sIdx += pixelStride
+                }
+                dst.put(rowBytes, 0, col)
+            }
+        }
+        dst.flip()
+        return dst
+    }
+
+    private fun finalizeBurst(burst: BurstCaptureSession, timedOut: Boolean) {
+        if (burst.finalized) return
+        burst.finalized = true
+
+        burstTimeoutRunnable?.let { bgHandler?.removeCallbacks(it) }
+        burstTimeoutRunnable = null
+        if (activeBurst === burst) activeBurst = null
+        restorePreviewAfterBurst(burst)
+
+        val framesToProcess: List<MatchedYuvFrame> = if (burst.matchedFrames.isNotEmpty()) {
+            ArrayList(burst.matchedFrames)
+        } else if (burst.imagesByTimestamp.isNotEmpty()) {
+            burst.imagesByTimestamp.values.map { MatchedYuvFrame(it, null) }
+        } else {
+            emptyList()
+        }
+        burst.matchedFrames.clear()
+        burst.imagesByTimestamp.clear()
+        burst.resultsByTimestamp.clear()
+
+        if (framesToProcess.isEmpty()) {
+            Log.w(BURST_TAG, "burst#${burst.burstId} timedOut=$timedOut with 0 frames")
+            onCaptureError("Burst capture timed out (0 frames)")
+            return
+        }
+
+        val fallbackSingle = framesToProcess.size < BURST_MIN_FRAMES
+        Log.i(
+            BURST_TAG,
+            "burst#${burst.burstId} collected=${framesToProcess.size}/${burst.expectedCount} timedOut=$timedOut fallbackSingle=$fallbackSingle"
+        )
+
+        val queued = pendingMergeJobs.incrementAndGet()
+        emitState("LIVE")
+
+        ioExecutor.execute {
+            try {
+                // Step 2: select sharpest among the first 3 frames (or all if fewer arrived) by Y Laplacian variance
+                val candidates = framesToProcess.take(3)
+                var refIdx = 0
+                var bestVar = -1.0
+                val variances = DoubleArray(framesToProcess.size)
+                for (i in candidates.indices) {
+                    val v = computeYuvLaplacianVariance(candidates[i].frame)
+                    variances[i] = v
+                    if (v > bestVar) {
+                        bestVar = v
+                        refIdx = i
+                    }
+                }
+                Log.i(
+                    BURST_TAG,
+                    "burst#${burst.burstId} sharpness=${variances.take(candidates.size).joinToString(",") { String.format(Locale.US, "%.1f", it) }} refIdx=$refIdx"
+                )
+
+                if (burst.debugSaveFrames) {
+                    dumpBurstDebugFrames(burst, framesToProcess, variances, refIdx)
+                }
+
+                val refMatched = framesToProcess[refIdx]
+                val frameCount = framesToProcess.size
+                if (framesToProcess is MutableList) {
+                    framesToProcess.clear()
+                }
+                val jpegBytes = encodeYuvFrameToJpegWithExif(
+                    frame = refMatched.frame,
+                    result = refMatched.result,
+                    burst = burst
+                )
+
+                // Release direct frame references before CPU grading/IO
+                val saved = ColorGradeEngine.gradeAndSave(
+                    context = context,
+                    jpegBytes = jpegBytes,
+                    grade = burst.grade,
+                    cubeLut = burst.cubeLut,
+                    frameStyle = burst.frameStyle
+                )
+                val baseLabel = burst.cubeLut?.name ?: burst.grade.name
+                val tag = if (fallbackSingle) "$baseLabel (1/$frameCount)" else "$baseLabel (ref#$refIdx)"
+                Log.i(BURST_TAG, "burst#${burst.burstId} saved ${saved.fileName} (${saved.sizeKb}KB) refIdx=$refIdx")
+                onPhotoSaved(saved, tag)
+            } catch (e: Exception) {
+                Log.e(BURST_TAG, "burst#${burst.burstId} save failed: ${e.message}", e)
+                onCaptureError("Save failed: ${e.message}")
+            } finally {
+                val remaining = pendingMergeJobs.decrementAndGet().coerceAtLeast(0)
+                if (remaining == 0) {
+                    emitState("LIVE")
+                }
+            }
+        }
+    }
+
+    private fun computeYuvLaplacianVariance(frame: CapturedYuvFrame): Double {
+        val w = frame.width
+        val h = frame.height
+        if (w < 8 || h < 8) return 0.0
+
+        val x0 = w / 4
+        val y0 = h / 4
+        val cropW = (w / 2).coerceAtLeast(4)
+        val cropH = (h / 2).coerceAtLeast(4)
+        val yBuf = frame.yBuffer.duplicate()
+        val crop = ByteArray(cropW * cropH)
+        for (row in 0 until cropH) {
+            yBuf.position((y0 + row) * w + x0)
+            yBuf.get(crop, row * cropW, cropW)
+        }
+
+        var sum = 0.0
+        var sumSq = 0.0
+        var count = 0
+        var y = 1
+        while (y < cropH - 1) {
+            val rOff = y * cropW
+            var x = 1
+            while (x < cropW - 1) {
+                val idx = rOff + x
+                val c = crop[idx].toInt() and 0xFF
+                val n = crop[idx - cropW].toInt() and 0xFF
+                val s = crop[idx + cropW].toInt() and 0xFF
+                val l = crop[idx - 1].toInt() and 0xFF
+                val r = crop[idx + 1].toInt() and 0xFF
+                val lap = 4 * c - n - s - l - r
+                sum += lap
+                sumSq += (lap * lap).toDouble()
+                count++
+                x += 2
+            }
+            y += 2
+        }
+        if (count == 0) return 0.0
+        val mean = sum / count
+        return (sumSq / count) - mean * mean
+    }
+
+    private fun encodeYuvFrameToJpegWithExif(
+        frame: CapturedYuvFrame,
+        result: TotalCaptureResult?,
+        burst: BurstCaptureSession
+    ): ByteArray {
+        val w = frame.width
+        val h = frame.height
+        val ySize = w * h
+        val cw = (w + 1) / 2
+        val ch = (h + 1) / 2
+        val chromaLen = cw * ch
+
+        val nv21 = ByteArray(ySize + chromaLen * 2)
+        val yDup = frame.yBuffer.duplicate()
+        yDup.clear()
+        yDup.get(nv21, 0, minOf(ySize, yDup.remaining()))
+
+        val uDup = frame.uBuffer.duplicate()
+        val vDup = frame.vBuffer.duplicate()
+        uDup.clear()
+        vDup.clear()
+        val uArr = ByteArray(chromaLen)
+        val vArr = ByteArray(chromaLen)
+        uDup.get(uArr, 0, minOf(chromaLen, uDup.remaining()))
+        vDup.get(vArr, 0, minOf(chromaLen, vDup.remaining()))
+
+        var outIdx = ySize
+        for (i in 0 until chromaLen) {
+            nv21[outIdx++] = vArr[i]
+            nv21[outIdx++] = uArr[i]
+        }
+
+        val yuvImg = YuvImage(nv21, ImageFormat.NV21, w, h, null)
+        val rawBaos = ByteArrayOutputStream(ySize / 3)
+        yuvImg.compressToJpeg(Rect(0, 0, w, h), 98, rawBaos)
+        val rawJpeg = rawBaos.toByteArray()
+
+        val tempFile = File(context.cacheDir, "cf_burst_exif_${System.nanoTime()}.jpg")
+        return try {
+            FileOutputStream(tempFile).use { fos ->
+                fos.write(rawJpeg)
+                fos.flush()
+            }
+            writeExifFromCaptureResult(tempFile, result, burst)
+            tempFile.readBytes()
+        } finally {
+            tempFile.delete()
+        }
+    }
+
+    private fun writeExifFromCaptureResult(
+        file: File,
+        result: TotalCaptureResult?,
+        burst: BurstCaptureSession
+    ) {
+        try {
+            val exif = ExifInterface(file)
+            val exifOrientation = when (burst.jpegOrientation) {
+                90 -> ExifInterface.ORIENTATION_ROTATE_90
+                180 -> ExifInterface.ORIENTATION_ROTATE_180
+                270 -> ExifInterface.ORIENTATION_ROTATE_270
+                else -> ExifInterface.ORIENTATION_NORMAL
+            }
+            exif.setAttribute(ExifInterface.TAG_ORIENTATION, exifOrientation.toString())
+            exif.setAttribute(ExifInterface.TAG_MAKE, Build.MANUFACTURER)
+            exif.setAttribute(ExifInterface.TAG_MODEL, Build.MODEL)
+            val nowStr = SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US).format(Date())
+            exif.setAttribute(ExifInterface.TAG_DATETIME, nowStr)
+            exif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, nowStr)
+            exif.setAttribute(ExifInterface.TAG_DATETIME_DIGITIZED, nowStr)
+
+            val chars = burst.characteristics
+            val aperture = result?.get(CaptureResult.LENS_APERTURE)
+                ?: chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)?.firstOrNull()
+            if (aperture != null && aperture > 0f) {
+                exif.setAttribute(ExifInterface.TAG_F_NUMBER, "${(aperture * 100f).roundToInt()}/100")
+            }
+
+            val focal = result?.get(CaptureResult.LENS_FOCAL_LENGTH)
+                ?: chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()
+            if (focal != null && focal > 0f) {
+                exif.setAttribute(ExifInterface.TAG_FOCAL_LENGTH, "${(focal * 1000f).roundToInt()}/1000")
+            }
+            computeEquiv35mm(chars)?.let { eq35 ->
+                exif.setAttribute(ExifInterface.TAG_FOCAL_LENGTH_IN_35MM_FILM, eq35.toString())
+            }
+
+            val expNs = result?.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: burst.preBurstExpNs
+            if (expNs != null && expNs > 0L) {
+                val sec = expNs / 1_000_000_000.0
+                exif.setAttribute(ExifInterface.TAG_EXPOSURE_TIME, String.format(Locale.US, "%.8f", sec))
+            }
+
+            val iso = result?.get(CaptureResult.SENSOR_SENSITIVITY) ?: burst.preBurstIso
+            if (iso != null && iso > 0) {
+                exif.setAttribute(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY, iso.toString())
+            }
+
+            val evBias = burst.burstEvIndex * evStep
+            exif.setAttribute(ExifInterface.TAG_EXPOSURE_BIAS_VALUE, "${(evBias * 100f).roundToInt()}/100")
+            exif.setAttribute(
+                ExifInterface.TAG_WHITE_BALANCE,
+                if (proConfig.wbPreset == WhiteBalancePreset.AUTO) "0" else "1"
+            )
+            exif.saveAttributes()
+        } catch (e: Exception) {
+            Log.w(BURST_TAG, "writeExif failed: ${e.message}")
+        }
+    }
+
+    private fun dumpBurstDebugFrames(
+        burst: BurstCaptureSession,
+        frames: List<MatchedYuvFrame>,
+        variances: DoubleArray,
+        refIdx: Int
+    ) {
+        val baseDir = context.getExternalFilesDir("burst_debug") ?: return
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
+        val dir = File(baseDir, "burst_${stamp}_cam${burst.cameraId}").apply { mkdirs() }
+        val meta = StringBuilder()
+        meta.append("cameraId=").append(burst.cameraId).append('\n')
+        meta.append("facing=").append(burst.facing).append('\n')
+        meta.append("width=").append(frames[0].frame.width).append('\n')
+        meta.append("height=").append(frames[0].frame.height).append('\n')
+        meta.append("format=I420_TIGHT\n")
+        meta.append("jpegOrientation=").append(burst.jpegOrientation).append('\n')
+        meta.append("userEvIndex=").append(burst.userEvIndex).append('\n')
+        meta.append("burstEvIndex=").append(burst.burstEvIndex).append('\n')
+        meta.append("evStep=").append(evStep).append('\n')
+        meta.append("isLowLight=").append(burst.isLowLight).append('\n')
+        meta.append("refIdx=").append(refIdx).append('\n')
+        meta.append("frameCount=").append(frames.size).append('\n')
+
+        for ((idx, matched) in frames.withIndex()) {
+            val f = matched.frame
+            val outFile = File(dir, "frame_$idx.yuv")
+            FileOutputStream(outFile).use { fos ->
+                val ch = fos.channel
+                val yDup = f.yBuffer.duplicate().apply { clear() }
+                val uDup = f.uBuffer.duplicate().apply { clear() }
+                val vDup = f.vBuffer.duplicate().apply { clear() }
+                while (yDup.hasRemaining()) ch.write(yDup)
+                while (uDup.hasRemaining()) ch.write(uDup)
+                while (vDup.hasRemaining()) ch.write(vDup)
+                fos.flush()
+            }
+            val iso = matched.result?.get(CaptureResult.SENSOR_SENSITIVITY)
+            val expNs = matched.result?.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+            meta.append("frame_").append(idx)
+                .append(" ts=").append(f.timestampNs)
+                .append(" iso=").append(iso)
+                .append(" expNs=").append(expNs)
+                .append(" lapVar=").append(String.format(Locale.US, "%.2f", variances[idx]))
+                .append('\n')
+        }
+        File(dir, "metadata.txt").writeText(meta.toString())
+        Log.i(BURST_TAG, "debug dumped ${frames.size} YUV frames to ${dir.absolutePath}")
+    }
+
+    private fun computeEquiv35mm(chars: CameraCharacteristics): Int? {
+        val focal = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: return null
+        val sensorSize = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE) ?: return null
+        if (sensorSize.width <= 0f) return null
+        return (36f * focal / sensorSize.width).roundToInt()
     }
 
     private fun beginCloseCameraInternal() {
@@ -816,6 +1650,16 @@ class Camera2Controller(
         focusResetRunnable = null
         precaptureTimeoutRunnable?.let { handler?.removeCallbacks(it) }
         precaptureTimeoutRunnable = null
+        burstTimeoutRunnable?.let { handler?.removeCallbacks(it) }
+        burstTimeoutRunnable = null
+        activeBurst?.let { burst ->
+            if (!burst.finalized && (burst.matchedFrames.isNotEmpty() || burst.imagesByTimestamp.isNotEmpty())) {
+                finalizeBurst(burst, timedOut = true)
+            } else {
+                burst.finalized = true
+                activeBurst = null
+            }
+        }
         cancelZoomAnimation()
 
         val dev = cameraDevice
@@ -889,6 +1733,15 @@ class Camera2Controller(
         focusResetRunnable = null
         precaptureTimeoutRunnable?.let { bgHandler?.removeCallbacks(it) }
         precaptureTimeoutRunnable = null
+        burstTimeoutRunnable?.let { bgHandler?.removeCallbacks(it) }
+        burstTimeoutRunnable = null
+        activeBurst?.let {
+            it.finalized = true
+            it.imagesByTimestamp.clear()
+            it.resultsByTimestamp.clear()
+            it.matchedFrames.clear()
+        }
+        activeBurst = null
         try {
             captureSession?.stopRepeating()
         } catch (_: Exception) {
@@ -1022,6 +1875,94 @@ class Camera2Controller(
         if (desiredAb in abModes) builder.set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, desiredAb)
     }
 
+    private fun applyBurstQualityControls(
+        builder: CaptureRequest.Builder,
+        chars: CameraCharacteristics
+    ) {
+        builder.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
+        builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
+
+        val hasFlash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+        val isBack = chars.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
+        if (hasFlash && isBack) {
+            builder.set(
+                CaptureRequest.FLASH_MODE,
+                if (proConfig.torchOn) CameraMetadata.FLASH_MODE_TORCH else CameraMetadata.FLASH_MODE_OFF
+            )
+        }
+
+        val awbModes = chars.get(CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES) ?: IntArray(0)
+        val desiredWb = if (proConfig.wbPreset.mode in awbModes) {
+            proConfig.wbPreset.mode
+        } else {
+            CameraMetadata.CONTROL_AWB_MODE_AUTO
+        }
+        if (desiredWb in awbModes) {
+            builder.set(CaptureRequest.CONTROL_AWB_MODE, desiredWb)
+        }
+
+        val antibanding = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_ANTIBANDING_MODES) ?: IntArray(0)
+        val desiredAbGrid = if (proConfig.flicker.mode in antibanding) {
+            proConfig.flicker.mode
+        } else {
+            CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_AUTO
+        }
+        if (desiredAbGrid in antibanding) {
+            builder.set(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, desiredAbGrid)
+        }
+
+        val afModes = chars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: IntArray(0)
+        if (!aeAfLocked && CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE in afModes) {
+            builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+        }
+
+        val oisModes = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION) ?: IntArray(0)
+        if (CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON in oisModes) {
+            builder.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON)
+        }
+
+        val distModes = chars.get(CameraCharacteristics.DISTORTION_CORRECTION_AVAILABLE_MODES) ?: IntArray(0)
+        if (CameraMetadata.DISTORTION_CORRECTION_MODE_HIGH_QUALITY in distModes) {
+            builder.set(CaptureRequest.DISTORTION_CORRECTION_MODE, CameraMetadata.DISTORTION_CORRECTION_MODE_HIGH_QUALITY)
+        } else if (CameraMetadata.DISTORTION_CORRECTION_MODE_FAST in distModes) {
+            builder.set(CaptureRequest.DISTORTION_CORRECTION_MODE, CameraMetadata.DISTORTION_CORRECTION_MODE_FAST)
+        }
+
+        val shadingModes = chars.get(CameraCharacteristics.SHADING_AVAILABLE_MODES) ?: IntArray(0)
+        if (CameraMetadata.SHADING_MODE_HIGH_QUALITY in shadingModes) {
+            builder.set(CaptureRequest.SHADING_MODE, CameraMetadata.SHADING_MODE_HIGH_QUALITY)
+        }
+
+        val hotPixelModes = chars.get(CameraCharacteristics.HOT_PIXEL_AVAILABLE_HOT_PIXEL_MODES) ?: IntArray(0)
+        if (CameraMetadata.HOT_PIXEL_MODE_HIGH_QUALITY in hotPixelModes) {
+            builder.set(CaptureRequest.HOT_PIXEL_MODE, CameraMetadata.HOT_PIXEL_MODE_HIGH_QUALITY)
+        }
+
+        // Spec 5.2: Edge mode OFF if available; NR starts with FAST or MINIMAL for multi-frame merge
+        val edgeModes = chars.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES) ?: IntArray(0)
+        when {
+            CameraMetadata.EDGE_MODE_OFF in edgeModes ->
+                builder.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_OFF)
+            CameraMetadata.EDGE_MODE_FAST in edgeModes ->
+                builder.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_FAST)
+        }
+
+        val nrModes = chars.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES) ?: IntArray(0)
+        when {
+            CameraMetadata.NOISE_REDUCTION_MODE_FAST in nrModes ->
+                builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_FAST)
+            CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL in nrModes ->
+                builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL)
+            CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY in nrModes ->
+                builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY)
+        }
+
+        val abModes = chars.get(CameraCharacteristics.COLOR_CORRECTION_AVAILABLE_ABERRATION_MODES) ?: IntArray(0)
+        if (CameraMetadata.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY in abModes) {
+            builder.set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, CameraMetadata.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY)
+        }
+    }
+
     private fun chooseLowNoiseFpsRange(ranges: Array<Range<Int>>?): Range<Int>? {
         if (ranges == null || ranges.isEmpty()) return null
         val thirtyCap = ranges.filter { it.upper == 30 }
@@ -1100,8 +2041,17 @@ class Camera2Controller(
                 lastSwitchMs = lastSwitchDurationMs,
                 isHighResActive = activeHighResSize != null,
                 isCapturing = isCapturing,
+                isMerging = pendingMergeJobs.get() > 0,
                 status = status
             )
         )
+    }
+
+    companion object {
+        private const val BURST_TAG = "CineBurst"
+        private const val BURST_MIN_FRAMES = 3
+        private const val BURST_TIMEOUT_MS = 4000L
+        private const val LOW_LIGHT_ISO_THRESHOLD = 800
+        private const val LOW_LIGHT_EXP_NS_THRESHOLD = 33_333_333L
     }
 }

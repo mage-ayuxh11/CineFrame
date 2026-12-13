@@ -26,6 +26,7 @@ import android.util.Size
 import android.view.Surface
 import androidx.core.content.ContextCompat
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
@@ -74,6 +75,9 @@ object DeviceCapabilityProfiler {
     private const val PROBE_TAG = "CineProbe"
     @Volatile
     private var probeLogged = false
+    private val verifiedYuvSizes = ConcurrentHashMap<String, Size>()
+
+    fun getVerifiedYuvSize(cameraId: String): Size? = verifiedYuvSizes[cameraId]
 
     fun profile(context: Context): DeviceProfile {
         val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
@@ -318,6 +322,10 @@ object DeviceCapabilityProfiler {
         )
 
         val supportMap = probeSessionSupport(context, cameraManager, id, previewSize, largeYuv)
+        val bestSupportedYuv = largeYuv.firstOrNull { supportMap[it]?.startsWith("true") == true }
+        if (bestSupportedYuv != null) {
+            verifiedYuvSizes[id] = bestSupportedYuv
+        }
         for (s in largeYuv) {
             val minDurMs = map.getOutputMinFrameDuration(ImageFormat.YUV_420_888, s) / 1_000_000.0
             val stallMs = map.getOutputStallDuration(ImageFormat.YUV_420_888, s) / 1_000_000.0

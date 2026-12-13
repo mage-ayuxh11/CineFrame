@@ -1081,13 +1081,21 @@ private fun LiveCameraScreen(
                                 },
                             contentAlignment = Alignment.Center
                         ) {
-                            Text(
-                                text = if (lastSavedPhoto != null) "VIEW" else "PIC",
-                                color = if (lastSavedPhoto != null) Color(0xFFFFB300) else Color(0xFF70707A),
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 10.sp
-                            )
+                            if (camState.isMerging) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(22.dp),
+                                    color = Color(0xFFFFB300),
+                                    strokeWidth = 2.dp
+                                )
+                            } else {
+                                Text(
+                                    text = if (lastSavedPhoto != null) "VIEW" else "PIC",
+                                    color = if (lastSavedPhoto != null) Color(0xFFFFB300) else Color(0xFF70707A),
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 10.sp
+                                )
+                            }
                         }
 
                         val shutterRingColor = when {
