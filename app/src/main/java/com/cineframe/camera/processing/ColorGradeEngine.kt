@@ -170,13 +170,14 @@ object ColorGradeEngine {
         jpegBytes: ByteArray,
         grade: ColorGradeParams,
         cubeLut: CubeLutData?,
-        @Suppress("UNUSED_PARAMETER") frameStyle: FrameExportStyle = FrameExportStyle.OFF
+        @Suppress("UNUSED_PARAMETER") frameStyle: FrameExportStyle = FrameExportStyle.OFF,
+        jpegQuality: Int = 97
     ): SavedPhoto {
         val startMs = SystemClock.uptimeMillis()
         val needsPixelGrade = !grade.isIdentity() || cubeLut != null
         val lookLabel = cubeLut?.name ?: grade.name
 
-        if (!needsPixelGrade) {
+        if (!needsPixelGrade && jpegQuality >= 97) {
             val saved = MediaStoreSaver.saveJpeg(context, jpegBytes, lookName = lookLabel)
             val ms = (SystemClock.uptimeMillis() - startMs).coerceAtLeast(1L)
             return saved.copy(processingMs = ms)
@@ -195,12 +196,14 @@ object ColorGradeEngine {
         val bitmap = BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size, opts)
             ?: return MediaStoreSaver.saveJpeg(context, jpegBytes, lookName = lookLabel)
 
-        applyGradeAndLutInPlace(bitmap, grade, cubeLut)
+        if (needsPixelGrade) {
+            applyGradeAndLutInPlace(bitmap, grade, cubeLut)
+        }
 
         val tempFile = File(context.cacheDir, "cf_out_${System.nanoTime()}.jpg")
         try {
             FileOutputStream(tempFile).use { fos ->
-                bitmap.compress(Bitmap.CompressFormat.JPEG, 97, fos)
+                bitmap.compress(Bitmap.CompressFormat.JPEG, jpegQuality.coerceIn(70, 100), fos)
                 fos.flush()
             }
             bitmap.recycle()
@@ -251,7 +254,7 @@ object ColorGradeEngine {
         val tempFile = File(context.cacheDir, "cf_bmp_${System.nanoTime()}.jpg")
         try {
             FileOutputStream(tempFile).use { fos ->
-                bitmap.compress(Bitmap.CompressFormat.JPEG, jpegQuality, fos)
+                bitmap.compress(Bitmap.CompressFormat.JPEG, jpegQuality.coerceIn(70, 100), fos)
                 fos.flush()
             }
             bitmap.recycle()

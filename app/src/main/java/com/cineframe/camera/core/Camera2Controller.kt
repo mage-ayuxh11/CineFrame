@@ -74,7 +74,8 @@ data class ProCaptureConfig(
     val wbLocked: Boolean = false,
     val flicker: FlickerPreset = FlickerPreset.HZ_50,
     val nrLevel: ProcessingLevel = ProcessingLevel.HQ,
-    val sharpLevel: ProcessingLevel = ProcessingLevel.HQ
+    val sharpLevel: ProcessingLevel = ProcessingLevel.HQ,
+    val jpegQuality: Int = 97
 )
 
 data class ActiveCameraState(
@@ -225,6 +226,7 @@ class Camera2Controller(
     private var aeAfLocked: Boolean = false
     private var proConfig: ProCaptureConfig = ProCaptureConfig()
     @Volatile private var deviceRotationDegrees: Int = 0
+    @Volatile private var displayRotationDegrees: Int = 0
     @Volatile private var debugSaveBurstFrames: Boolean = false
     private var activePreviewSize: Size = Size(1440, 1080)
     private var activeCaptureSize: Size = Size(4080, 3060)
@@ -277,6 +279,10 @@ class Camera2Controller(
 
     fun setDeviceOrientation(degrees: Int) {
         deviceRotationDegrees = ((degrees % 360) + 360) % 360
+    }
+
+    fun setDisplayRotation(degrees: Int) {
+        displayRotationDegrees = ((degrees % 360) + 360) % 360
     }
 
     fun updateProConfig(config: ProCaptureConfig) {
@@ -463,20 +469,41 @@ class Camera2Controller(
             val sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
             val isFront = chars.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT
 
+            val natX: Float
+            val natY: Float
+            when (displayRotationDegrees) {
+                90 -> {
+                    natX = 1f - normY
+                    natY = normX
+                }
+                180 -> {
+                    natX = 1f - normX
+                    natY = 1f - normY
+                }
+                270 -> {
+                    natX = normY
+                    natY = 1f - normX
+                }
+                else -> {
+                    natX = normX
+                    natY = normY
+                }
+            }
+
             val sx: Float
             val sy: Float
             when (sensorOrientation) {
                 90 -> {
-                    sx = normY
-                    sy = 1f - normX
+                    sx = natY
+                    sy = 1f - natX
                 }
                 270 -> {
-                    sx = 1f - normY
-                    sy = if (isFront) 1f - normX else normX
+                    sx = 1f - natY
+                    sy = if (isFront) 1f - natX else natX
                 }
                 else -> {
-                    sx = normX
-                    sy = normY
+                    sx = natX
+                    sy = natY
                 }
             }
 
@@ -530,6 +557,34 @@ class Camera2Controller(
                     focusResetRunnable = reset
                     handler.postDelayed(reset, 3500L)
                 }
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    fun setAeAfLocked(locked: Boolean) {
+        if (!locked) {
+            unlockAeAf()
+            return
+        }
+        val handler = bgHandler ?: return
+        handler.post {
+            if (lifecycle != DeviceLifecycle.OPEN || isCapturing) return@post
+            val session = captureSession ?: return@post
+            val builder = previewBuilder ?: return@post
+            val chars = currentCharacteristics ?: return@post
+            val afModes = chars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: IntArray(0)
+            focusResetRunnable?.let { handler.removeCallbacks(it) }
+            focusResetRunnable = null
+            aeAfLocked = true
+            builder.set(CaptureRequest.CONTROL_AE_LOCK, true)
+            if (CameraMetadata.CONTROL_AF_MODE_AUTO in afModes) {
+                builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_AUTO)
+                builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
+            }
+            try {
+                session.setRepeatingRequest(builder.build(), repeatingPreviewCallback, handler)
+                emitState("LIVE")
             } catch (_: Exception) {
             }
         }
@@ -1177,7 +1232,8 @@ class Camera2Controller(
                                 bytes,
                                 gradeToApply,
                                 lutToApply,
-                                FrameExportStyle.OFF
+                                FrameExportStyle.OFF,
+                                proConfig.jpegQuality
                             )
                             val label = lutToApply?.name ?: gradeToApply.name
                             onPhotoSaved(saved, label)
@@ -1436,7 +1492,7 @@ class Camera2Controller(
                             grade = burst.grade,
                             cubeLut = burst.cubeLut,
                             frameStyle = FrameExportStyle.OFF,
-                            jpegQuality = 97,
+                            jpegQuality = proConfig.jpegQuality,
                             populateExif = { exif ->
                                 populateExifFromCaptureResult(exif, refResult, burst)
                             }
@@ -1490,7 +1546,8 @@ class Camera2Controller(
                     jpegBytes = jpegBytes,
                     grade = burst.grade,
                     cubeLut = burst.cubeLut,
-                    frameStyle = FrameExportStyle.OFF
+                    frameStyle = FrameExportStyle.OFF,
+                    jpegQuality = proConfig.jpegQuality
                 )
                 val tag = if (fallbackSingle) "$baseLabel (1/$frameCount)" else "$baseLabel (ref#$refIdx)"
                 Log.i(BURST_TAG, "burst#${burst.burstId} fallback saved ${saved.fileName} (${saved.sizeKb}KB) refIdx=$refIdx")

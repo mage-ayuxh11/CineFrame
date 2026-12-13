@@ -1,15 +1,16 @@
 package com.cineframe.camera
 
 import android.Manifest
-import android.content.Intent
+import android.content.Context
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.SurfaceTexture
 import android.os.Build
 import android.os.Bundle
-import android.os.SystemClock
 import android.util.Log
 import android.view.OrientationEventListener
+import android.view.Surface
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -33,8 +34,10 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -52,6 +55,7 @@ import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -72,17 +76,18 @@ import com.cineframe.camera.core.Camera2Controller
 import com.cineframe.camera.core.CoachMode
 import com.cineframe.camera.core.DeviceCapabilityProfiler
 import com.cineframe.camera.core.DeviceProfile
+import com.cineframe.camera.core.FlickerPreset
 import com.cineframe.camera.core.FramingTelemetry
 import com.cineframe.camera.core.ProCaptureConfig
 import com.cineframe.camera.core.SceneryAnalysis
 import com.cineframe.camera.core.SmartSceneryAnalyzer
 import com.cineframe.camera.core.WhiteBalancePreset
 import com.cineframe.camera.processing.ColorGradeEngine
+import com.cineframe.camera.processing.ColorGradeParams
 import com.cineframe.camera.processing.CubeLutData
 import com.cineframe.camera.processing.CubeLutEngine
 import com.cineframe.camera.processing.FrameExportStyle
 import com.cineframe.camera.processing.YuvBurstDenoiser
-import com.cineframe.camera.render.AssistOverlayMode
 import com.cineframe.camera.render.CameraGLSurfaceView
 import com.cineframe.camera.render.RgbHistogram
 import com.cineframe.camera.storage.SavedPhoto
@@ -93,6 +98,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 private data class LensBarSlot(
@@ -102,9 +108,103 @@ private data class LensBarSlot(
     val isUltraWide: Boolean
 )
 
-private enum class TuneTab(val label: String) {
-    GRADE("COLOR"),
-    TOOLS("CAMERA")
+private enum class ProSheetTab(val label: String) {
+    CAMERA("CAMERA"),
+    COLOR("COLOR")
+}
+
+private enum class AspectGuide(val label: String, val ratio: Float?) {
+    OFF("NONE", null),
+    CINEMA_2_39("2.39:1", 2.39f),
+    PORTRAIT_4_5("4:5", 4f / 5f),
+    SQUARE_1_1("1:1", 1f)
+}
+
+private data class PersistedCameraSettings(
+    val lensId: String,
+    val lastBackLensId: String,
+    val zoom: Float,
+    val presetId: String,
+    val cubeLutId: String?,
+    val coachMode: CoachMode,
+    val showGrid: Boolean,
+    val aspectGuide: AspectGuide,
+    val showHistogram: Boolean,
+    val peakingEnabled: Boolean,
+    val zebrasEnabled: Boolean,
+    val falseColorEnabled: Boolean,
+    val evIndex: Int,
+    val proConfig: ProCaptureConfig,
+    val showLookPicker: Boolean
+)
+
+private object CineSettingsStore {
+    private const val PREFS = "cineframe_settings_v1"
+
+    fun load(context: Context, defaultLensId: String, defaultBackId: String): PersistedCameraSettings {
+        val p = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val coach = runCatching {
+            CoachMode.valueOf(p.getString("coach_mode", CoachMode.GUIDE.name) ?: CoachMode.GUIDE.name)
+        }.getOrDefault(CoachMode.GUIDE)
+        val guide = runCatching {
+            AspectGuide.valueOf(p.getString("aspect_guide", AspectGuide.OFF.name) ?: AspectGuide.OFF.name)
+        }.getOrDefault(AspectGuide.OFF)
+        val wb = runCatching {
+            WhiteBalancePreset.valueOf(p.getString("wb_preset", WhiteBalancePreset.AUTO.name) ?: WhiteBalancePreset.AUTO.name)
+        }.getOrDefault(WhiteBalancePreset.AUTO)
+        val flicker = runCatching {
+            FlickerPreset.valueOf(p.getString("flicker", FlickerPreset.HZ_50.name) ?: FlickerPreset.HZ_50.name)
+        }.getOrDefault(FlickerPreset.HZ_50)
+
+        return PersistedCameraSettings(
+            lensId = p.getString("lens_id", defaultLensId) ?: defaultLensId,
+            lastBackLensId = p.getString("last_back_lens_id", defaultBackId) ?: defaultBackId,
+            zoom = p.getFloat("zoom", 1f).coerceIn(1f, 8f),
+            presetId = p.getString("preset_id", ColorGradeEngine.BUILTIN_PRESETS.first().id)
+                ?: ColorGradeEngine.BUILTIN_PRESETS.first().id,
+            cubeLutId = p.getString("cube_lut_id", null),
+            coachMode = coach,
+            showGrid = p.getBoolean("show_grid", true),
+            aspectGuide = guide,
+            showHistogram = p.getBoolean("show_histogram", false),
+            peakingEnabled = p.getBoolean("assist_peaking", false),
+            zebrasEnabled = p.getBoolean("assist_zebras", false),
+            falseColorEnabled = p.getBoolean("assist_false_color", false),
+            evIndex = p.getInt("ev_index", 0),
+            proConfig = ProCaptureConfig(
+                torchOn = false,
+                wbPreset = wb,
+                wbLocked = p.getBoolean("wb_locked", false),
+                flicker = flicker,
+                jpegQuality = p.getInt("jpeg_quality", 97).coerceIn(80, 100)
+            ),
+            showLookPicker = p.getBoolean("show_look_picker", false)
+        )
+    }
+
+    fun save(context: Context, settings: PersistedCameraSettings) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putString("lens_id", settings.lensId)
+            .putString("last_back_lens_id", settings.lastBackLensId)
+            .putFloat("zoom", settings.zoom)
+            .putString("preset_id", settings.presetId)
+            .putString("cube_lut_id", settings.cubeLutId)
+            .putString("coach_mode", settings.coachMode.name)
+            .putBoolean("show_grid", settings.showGrid)
+            .putString("aspect_guide", settings.aspectGuide.name)
+            .putBoolean("show_histogram", settings.showHistogram)
+            .putBoolean("assist_peaking", settings.peakingEnabled)
+            .putBoolean("assist_zebras", settings.zebrasEnabled)
+            .putBoolean("assist_false_color", settings.falseColorEnabled)
+            .putInt("ev_index", settings.evIndex)
+            .putString("wb_preset", settings.proConfig.wbPreset.name)
+            .putBoolean("wb_locked", settings.proConfig.wbLocked)
+            .putString("flicker", settings.proConfig.flicker.name)
+            .putInt("jpeg_quality", settings.proConfig.jpegQuality)
+            .putBoolean("show_look_picker", settings.showLookPicker)
+            .apply()
+    }
 }
 
 class MainActivity : ComponentActivity() {
@@ -165,7 +265,10 @@ private fun CineFrameRoot(activity: ComponentActivity) {
                     fontSize = 18.sp
                 )
                 Spacer(modifier = Modifier.height(12.dp))
-                Button(onClick = { launcher.launch(requiredPermissions) }) {
+                Button(
+                    onClick = { launcher.launch(requiredPermissions) },
+                    modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                ) {
                     Text("Allow Camera Access")
                 }
             }
@@ -184,6 +287,8 @@ private fun LiveCameraScreen(
 ) {
     val haptics = LocalHapticFeedback.current
     val density = LocalDensity.current
+    val configuration = LocalConfiguration.current
+    val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
 
     val backLenses = remember(profile) { profile.lenses.filter { it.facing == "BACK" } }
     val frontLenses = remember(profile) { profile.lenses.filter { it.facing == "FRONT" } }
@@ -191,7 +296,86 @@ private fun LiveCameraScreen(
     val ultraWideLens = remember(backLenses) { backLenses.drop(1).firstOrNull() }
 
     val defaultLensId = mainBackLens?.cameraId ?: frontLenses.firstOrNull()?.cameraId ?: "0"
+    val defaultBackId = mainBackLens?.cameraId ?: defaultLensId
     val defaultFrontId = remember(frontLenses) { frontLenses.firstOrNull()?.cameraId ?: defaultLensId }
+
+    val restored = remember(profile) {
+        CineSettingsStore.load(activity, defaultLensId, defaultBackId)
+    }
+
+    var presets by remember { mutableStateOf(ColorGradeEngine.loadAllPresets(activity)) }
+    var cubeLuts by remember { mutableStateOf(CubeLutEngine.loadSavedLuts(activity)) }
+    var activeGrade by remember {
+        mutableStateOf(
+            presets.firstOrNull { it.id == restored.presetId } ?: presets.first()
+        )
+    }
+    var activeCubeLut by remember {
+        mutableStateOf(
+            restored.cubeLutId?.let { id -> cubeLuts.firstOrNull { it.id == id } }
+        )
+    }
+
+    // Auto-Framing Coach State (Default GUIDE so horizon bar renders on first boot)
+    var coachMode by remember { mutableStateOf(restored.coachMode) }
+    var telemetry by remember { mutableStateOf(FramingTelemetry()) }
+    var sceneryAnalysis by remember { mutableStateOf(SceneryAnalysis()) }
+    var wasLevel by remember { mutableStateOf(false) }
+    val isDebuggable = remember(activity) {
+        (activity.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+    }
+
+    // PRO Sheet & Assists State (hidden by default per SPEC §5.5)
+    var showProSheet by remember { mutableStateOf(false) }
+    var proTab by remember { mutableStateOf(ProSheetTab.CAMERA) }
+    var showLookPicker by remember { mutableStateOf(restored.showLookPicker) }
+    var showGrid by remember { mutableStateOf(restored.showGrid) }
+    var aspectGuide by remember { mutableStateOf(restored.aspectGuide) }
+    var peakingEnabled by remember { mutableStateOf(restored.peakingEnabled) }
+    var zebrasEnabled by remember { mutableStateOf(restored.zebrasEnabled) }
+    var falseColorEnabled by remember { mutableStateOf(restored.falseColorEnabled) }
+    var showHistogram by remember { mutableStateOf(restored.showHistogram) }
+    var liveHistogram by remember { mutableStateOf<RgbHistogram?>(null) }
+    var liveFps by remember { mutableIntStateOf(0) }
+    var proConfig by remember { mutableStateOf(restored.proConfig) }
+    var pendingEvRestore by remember { mutableIntStateOf(restored.evIndex) }
+    var showProfiler by remember { mutableStateOf(false) }
+    var hudHidden by remember { mutableStateOf(false) }
+
+    // Camera State
+    val validInitialLensId = remember(profile, restored.lensId) {
+        if (profile.lenses.any { it.cameraId == restored.lensId }) restored.lensId else defaultLensId
+    }
+    val validInitialBackId = remember(backLenses, restored.lastBackLensId) {
+        if (backLenses.any { it.cameraId == restored.lastBackLensId }) restored.lastBackLensId else defaultBackId
+    }
+    var selectedLensId by remember { mutableStateOf(validInitialLensId) }
+    var lastBackLensId by remember { mutableStateOf(validInitialBackId) }
+    var selectedZoomPreset by remember { mutableFloatStateOf(restored.zoom) }
+    var switchGen by remember { mutableIntStateOf(1) }
+
+    var camState by remember { mutableStateOf(ActiveCameraState(cameraId = validInitialLensId, evIndex = restored.evIndex)) }
+    var lastSavedPhoto by remember { mutableStateOf<SavedPhoto?>(null) }
+    var showPostCapturePill by remember { mutableStateOf(false) }
+    var showFrameSheet by remember { mutableStateOf(false) }
+    var frameSheetInitialPhoto by remember { mutableStateOf<SavedPhoto?>(null) }
+    var toastMessage by remember { mutableStateOf<String?>(null) }
+    var shutterFlash by remember { mutableStateOf(false) }
+    var focusPoint by remember { mutableStateOf<Offset?>(null) }
+    var viewportSize by remember { mutableStateOf(IntSize(1, 1)) }
+
+    var glViewRef by remember { mutableStateOf<CameraGLSurfaceView?>(null) }
+    var latestSurfaceTexture by remember { mutableStateOf<SurfaceTexture?>(null) }
+    var pinchZoomRef by remember { mutableFloatStateOf(restored.zoom) }
+    var isPinching by remember { mutableStateOf(false) }
+    var swipeAccumX by remember { mutableFloatStateOf(0f) }
+
+    val activeLens = remember(profile, selectedLensId) {
+        profile.lenses.firstOrNull { it.cameraId == selectedLensId }
+    }
+    val isFront = activeLens?.facing == "FRONT"
+    val isOnMainBack = selectedLensId == mainBackLens?.cameraId
+    val isOnUltraWide = ultraWideLens != null && selectedLensId == ultraWideLens.cameraId
 
     val lensSlots = remember(mainBackLens, ultraWideLens) {
         buildList {
@@ -205,62 +389,6 @@ private fun LiveCameraScreen(
             }
         }
     }
-
-    // Core Creative State
-    var presets by remember { mutableStateOf(ColorGradeEngine.loadAllPresets(activity)) }
-    var cubeLuts by remember { mutableStateOf(CubeLutEngine.loadSavedLuts(activity)) }
-    var activeGrade by remember { mutableStateOf(presets.first()) }
-    var activeCubeLut by remember { mutableStateOf<CubeLutData?>(null) }
-    var frameStyle by remember { mutableStateOf(FrameExportStyle.OFF) }
-
-    // Auto-Framing Coach State (Default: GUIDE ON so you immediately see the live horizon level)
-    var coachMode by remember { mutableStateOf(CoachMode.GUIDE) }
-    var telemetry by remember { mutableStateOf(FramingTelemetry()) }
-    var sceneryAnalysis by remember { mutableStateOf(SceneryAnalysis()) }
-    var wasLevel by remember { mutableStateOf(false) }
-    val isDebuggable = remember(activity) {
-        (activity.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
-    }
-
-    // Tucked-away TUNE Drawer State
-    var showTuneDrawer by remember { mutableStateOf(false) }
-    var tuneTab by remember { mutableStateOf(TuneTab.GRADE) }
-    var showGrid by remember { mutableStateOf(true) }
-    var assistMode by remember { mutableStateOf(AssistOverlayMode.OFF) }
-    var showHistogram by remember { mutableStateOf(false) }
-    var liveHistogram by remember { mutableStateOf<RgbHistogram?>(null) }
-    var proConfig by remember { mutableStateOf(ProCaptureConfig()) }
-    var showProfiler by remember { mutableStateOf(false) }
-    var hudHidden by remember { mutableStateOf(false) }
-
-    // Camera State
-    var selectedLensId by remember { mutableStateOf(defaultLensId) }
-    var lastBackLensId by remember { mutableStateOf(mainBackLens?.cameraId ?: defaultLensId) }
-    var selectedZoomPreset by remember { mutableStateOf(1f) }
-    var switchGen by remember { mutableIntStateOf(1) }
-
-    var camState by remember { mutableStateOf(ActiveCameraState(cameraId = defaultLensId)) }
-    var lastSavedPhoto by remember { mutableStateOf<SavedPhoto?>(null) }
-    var showPostCapturePill by remember { mutableStateOf(false) }
-    var showFrameSheet by remember { mutableStateOf(false) }
-    var frameSheetInitialPhoto by remember { mutableStateOf<SavedPhoto?>(null) }
-    var toastMessage by remember { mutableStateOf<String?>(null) }
-    var shutterFlash by remember { mutableStateOf(false) }
-    var focusPoint by remember { mutableStateOf<Offset?>(null) }
-    var viewportSize by remember { mutableStateOf(IntSize(1, 1)) }
-
-    var glViewRef by remember { mutableStateOf<CameraGLSurfaceView?>(null) }
-    var latestSurfaceTexture by remember { mutableStateOf<SurfaceTexture?>(null) }
-    var pinchZoomRef by remember { mutableStateOf(1f) }
-    var isPinching by remember { mutableStateOf(false) }
-    var swipeAccumX by remember { mutableFloatStateOf(0f) }
-
-    val activeLens = remember(profile, selectedLensId) {
-        profile.lenses.firstOrNull { it.cameraId == selectedLensId }
-    }
-    val isFront = activeLens?.facing == "FRONT"
-    val isOnMainBack = selectedLensId == mainBackLens?.cameraId
-    val isOnUltraWide = ultraWideLens != null && selectedLensId == ultraWideLens.cameraId
 
     val cubePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
@@ -299,6 +427,60 @@ private fun LiveCameraScreen(
             onCaptureError = { err ->
                 activity.runOnUiThread { toastMessage = err }
             }
+        )
+    }
+
+    // Apply persisted ProCaptureConfig and EV on camera readiness
+    LaunchedEffect(Unit) {
+        controller.updateProConfig(proConfig)
+    }
+    LaunchedEffect(camState.status, camState.cameraId) {
+        if (camState.status == "LIVE" && pendingEvRestore != 0) {
+            val clampedEv = pendingEvRestore.coerceIn(camState.evMin, camState.evMax)
+            if (camState.evIndex != clampedEv) {
+                controller.setExposureCompensation(clampedEv)
+            }
+            pendingEvRestore = 0
+        }
+    }
+
+    // Persist settings whenever user changes any parameter so state survives rotation & restart
+    LaunchedEffect(
+        selectedLensId,
+        lastBackLensId,
+        selectedZoomPreset,
+        activeGrade.id,
+        activeCubeLut?.id,
+        coachMode,
+        showGrid,
+        aspectGuide,
+        showHistogram,
+        peakingEnabled,
+        zebrasEnabled,
+        falseColorEnabled,
+        camState.evIndex,
+        proConfig,
+        showLookPicker
+    ) {
+        CineSettingsStore.save(
+            activity,
+            PersistedCameraSettings(
+                lensId = selectedLensId,
+                lastBackLensId = lastBackLensId,
+                zoom = selectedZoomPreset,
+                presetId = activeGrade.id,
+                cubeLutId = activeCubeLut?.id,
+                coachMode = coachMode,
+                showGrid = showGrid,
+                aspectGuide = aspectGuide,
+                showHistogram = showHistogram,
+                peakingEnabled = peakingEnabled,
+                zebrasEnabled = zebrasEnabled,
+                falseColorEnabled = falseColorEnabled,
+                evIndex = camState.evIndex,
+                proConfig = proConfig,
+                showLookPicker = showLookPicker
+            )
         )
     }
 
@@ -355,7 +537,6 @@ private fun LiveCameraScreen(
         wasLevel = telemetry.isLevel
     }
 
-    // Sync SmartSceneryAnalyzer auto-shutter mode & capture blockers (SPEC §5.4)
     LaunchedEffect(coachMode, sceneryAnalyzer) {
         sceneryAnalyzer.setAutoShutterEnabled(coachMode == CoachMode.AUTO)
     }
@@ -366,7 +547,7 @@ private fun LiveCameraScreen(
         camState.isCapturing,
         camState.isMerging,
         camState.status,
-        showTuneDrawer,
+        showProSheet,
         showProfiler,
         showFrameSheet,
         sceneryAnalyzer
@@ -375,15 +556,44 @@ private fun LiveCameraScreen(
         val blocked = isFocusing ||
             camState.isCapturing ||
             camState.isMerging ||
-            showTuneDrawer ||
+            showProSheet ||
             showProfiler ||
             showFrameSheet ||
             camState.status != "LIVE"
         sceneryAnalyzer.setCaptureBlocked(blocked)
     }
 
-    // Push live look & optional assist overlay to OpenGL
-    LaunchedEffect(activeGrade, activeCubeLut, isOnUltraWide, activeLens, assistMode, glViewRef) {
+    // Sync Window Display Rotation for smooth portrait & landscape camera preview + tap-to-focus
+    val displayRotationDeg = remember(configuration, viewportSize) {
+        val rot = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            activity.display?.rotation ?: Surface.ROTATION_0
+        } else {
+            @Suppress("DEPRECATION")
+            activity.windowManager.defaultDisplay.rotation
+        }
+        when (rot) {
+            Surface.ROTATION_90 -> 90
+            Surface.ROTATION_180 -> 180
+            Surface.ROTATION_270 -> 270
+            else -> 0
+        }
+    }
+    LaunchedEffect(displayRotationDeg, glViewRef) {
+        glViewRef?.setDisplayRotation(displayRotationDeg)
+        controller.setDisplayRotation(displayRotationDeg)
+    }
+
+    // Push live look & independent preview assists to OpenGL
+    LaunchedEffect(
+        activeGrade,
+        activeCubeLut,
+        isOnUltraWide,
+        activeLens,
+        peakingEnabled,
+        zebrasEnabled,
+        falseColorEnabled,
+        glViewRef
+    ) {
         val view = glViewRef ?: return@LaunchedEffect
         val distortionK = if (isOnUltraWide && activeLens?.supportsDistortionCorrection == false) {
             -0.12f
@@ -394,7 +604,9 @@ private fun LiveCameraScreen(
             grade = activeGrade,
             cubeLut = activeCubeLut,
             distortionK = distortionK,
-            assistMode = assistMode,
+            peakingEnabled = peakingEnabled,
+            zebrasEnabled = zebrasEnabled,
+            falseColorEnabled = falseColorEnabled,
             zebraThreshold = 0.85f,
             peakingR = 1f,
             peakingG = 0.2f,
@@ -402,7 +614,7 @@ private fun LiveCameraScreen(
         )
     }
 
-    // Sync readback, camera facing, and graded RGB histogram state to GL renderer
+    // Sync readback, camera facing, live FPS, and graded RGB histogram state to GL renderer
     LaunchedEffect(coachMode, isFront, showHistogram, hudHidden, glViewRef) {
         val view = glViewRef ?: return@LaunchedEffect
         view.setAutoFrameEnabled(coachMode != CoachMode.OFF)
@@ -413,6 +625,9 @@ private fun LiveCameraScreen(
         view.setOnHistogramListener(
             if (histVisible) { hist -> activity.runOnUiThread { liveHistogram = hist } } else null
         )
+        view.setOnFpsListener { fps ->
+            activity.runOnUiThread { liveFps = fps }
+        }
         view.setOnReadbackFrameListener { frame, onDone ->
             var delegated = false
             try {
@@ -535,26 +750,24 @@ private fun LiveCameraScreen(
     }
 
     val selectedSlotIndex = remember(lensSlots, selectedLensId, selectedZoomPreset) {
-        if (lensSlots.isEmpty()) 0
-        else if (isOnUltraWide) lensSlots.indexOfFirst { it.isUltraWide }.coerceAtLeast(0)
-        else lensSlots.withIndex().filter { !it.value.isUltraWide }
-            .minByOrNull { abs(it.value.zoom - selectedZoomPreset) }?.index ?: 0
+        val exact = lensSlots.indexOfFirst { it.cameraId == selectedLensId && abs(it.zoom - selectedZoomPreset) < 0.25f }
+        if (exact >= 0) exact else lensSlots.indexOfFirst { it.cameraId == selectedLensId }.coerceAtLeast(0)
     }
 
-    val shutterScale by animateFloatAsState(
-        targetValue = if (shutterFlash || camState.isCapturing) 0.86f else 1f,
-        animationSpec = tween(durationMillis = 90),
-        label = "shutterScale"
-    )
+    val evValue = camState.evIndex * camState.evStep
+    val evDisplay = if (camState.evIndex == 0) "0.0" else String.format(Locale.US, "%+.1f", evValue)
+    val activeLookName = activeCubeLut?.name ?: activeGrade.name
 
-    val showLiveZoomBadge = isOnMainBack && (isPinching || abs(camState.zoomRatio - selectedZoomPreset) > 0.15f)
     val badgeAlpha by animateFloatAsState(
-        targetValue = if (showLiveZoomBadge) 1f else 0f,
-        animationSpec = tween(durationMillis = 120),
+        targetValue = if (isPinching || camState.zoomRatio > 1.05f) 1f else 0f,
+        animationSpec = tween(durationMillis = 160),
         label = "zoomBadgeAlpha"
     )
-
-    val evDisplay = String.format(Locale.US, "%+.1f", camState.evIndex * camState.evStep)
+    val shutterScale by animateFloatAsState(
+        targetValue = if (shutterFlash || camState.isCapturing) 0.86f else 1f,
+        animationSpec = spring(dampingRatio = 0.65f, stiffness = 500f),
+        label = "shutterScale"
+    )
 
     Box(
         modifier = Modifier
@@ -562,15 +775,15 @@ private fun LiveCameraScreen(
             .background(Color.Black)
             .onSizeChanged { viewportSize = it }
     ) {
-        // Persistent OpenGL Viewfinder
+        // Fullscreen Graded OpenGL ES 3.2 Preview
         AndroidView(
             modifier = Modifier
                 .fillMaxSize()
                 .pointerInput(Unit) {
                     detectTapGestures(
                         onTap = { offset ->
-                            if (showTuneDrawer) {
-                                showTuneDrawer = false
+                            if (showProSheet) {
+                                showProSheet = false
                                 return@detectTapGestures
                             }
                             val w = viewportSize.width.coerceAtLeast(1).toFloat()
@@ -625,10 +838,10 @@ private fun LiveCameraScreen(
             }
         )
 
-        // Minimal Composition Grid + Visual-Only Horizon / Flat-Lay Level
+        // Thirds Grid + Aspect Guides (2.39:1, 4:5, 1:1) + Visual-Only Horizon Bar
         FramingCoachOverlay(
             showGrid = showGrid,
-            frameStyle = frameStyle,
+            aspectGuide = aspectGuide,
             coachMode = coachMode,
             telemetry = telemetry,
             modifier = Modifier.fillMaxSize()
@@ -687,7 +900,7 @@ private fun LiveCameraScreen(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .statusBarsPadding()
-                .padding(top = if (hudHidden) 14.dp else 62.dp)
+                .padding(top = if (hudHidden) 14.dp else 64.dp)
         ) {
             Surface(
                 color = Color(0xCC121216),
@@ -710,115 +923,140 @@ private fun LiveCameraScreen(
             exit = fadeOut(tween(140)),
             modifier = Modifier.fillMaxSize()
         ) {
-            Box(modifier = Modifier.fillMaxSize()) {
-                // Minimal 3-Pill Top Bar: COACH • FRM • TUNE
-                Row(
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .displayCutoutPadding()
+            ) {
+                // Single Compact Top Status Pill: FPS • EV • LUT • Auto-Frame Toggle (SPEC §5.5)
+                Surface(
+                    color = Color(0xC80D0D12),
+                    shape = RoundedCornerShape(24.dp),
                     modifier = Modifier
-                        .fillMaxWidth()
+                        .align(Alignment.TopCenter)
                         .statusBarsPadding()
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                        .padding(top = 10.dp, start = 12.dp, end = 12.dp)
+                        .heightIn(min = 48.dp)
+                        .border(1.dp, Color(0x33FFFFFF), RoundedCornerShape(24.dp))
                 ) {
-                    // Left: Auto-Framing Coach Mode (OFF -> GUIDE -> AUTO)
-                    val coachBg = when (coachMode) {
-                        CoachMode.OFF -> Color(0xAA0E0E12)
-                        CoachMode.GUIDE -> Color(0xFF1F2B22)
-                        CoachMode.AUTO -> Color(0xFF4ADE80)
-                    }
-                    val coachFg = when (coachMode) {
-                        CoachMode.OFF -> Color(0xFFB0B0B8)
-                        CoachMode.GUIDE -> Color(0xFF4ADE80)
-                        CoachMode.AUTO -> Color.Black
-                    }
-                    Surface(
-                        color = coachBg,
-                        shape = RoundedCornerShape(18.dp),
-                        modifier = Modifier
-                            .border(
-                                1.dp,
-                                if (coachMode == CoachMode.OFF) Color(0x33FFFFFF) else Color(0xFF4ADE80),
-                                RoundedCornerShape(18.dp)
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = if (liveFps > 0) "$liveFps FPS" else "-- FPS",
+                            color = Color(0xFFD0D0DC),
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 10.sp
+                        )
+
+                        Text(
+                            text = "•",
+                            color = Color(0x55FFFFFF),
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 10.sp
+                        )
+
+                        Box(
+                            modifier = Modifier
+                                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .clickable {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    proTab = ProSheetTab.CAMERA
+                                    showProSheet = true
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "EV $evDisplay",
+                                color = if (camState.evIndex == 0) Color.White else Color(0xFFFFB300),
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 10.sp
                             )
-                            .clickable {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                val vals = CoachMode.entries
-                                coachMode = vals[(vals.indexOf(coachMode) + 1) % vals.size]
-                                toastMessage = when (coachMode) {
-                                    CoachMode.OFF -> "Framing Coach OFF"
-                                    CoachMode.GUIDE -> "Smart Coach ON"
-                                    CoachMode.AUTO -> "AUTO SHOT: Frame >=70 & hold 1.5s"
+                        }
+
+                        Text(
+                            text = "•",
+                            color = Color(0x55FFFFFF),
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 10.sp
+                        )
+
+                        Box(
+                            modifier = Modifier
+                                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .clickable {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    showLookPicker = !showLookPicker
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = activeLookName.take(8),
+                                color = if (!activeGrade.isIdentity() || activeCubeLut != null) Color(0xFFFFB300) else Color.White,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 10.sp
+                            )
+                        }
+
+                        val afBg = when (coachMode) {
+                            CoachMode.OFF -> Color(0xFF1A1A22)
+                            CoachMode.GUIDE -> Color(0xFF1F2B22)
+                            CoachMode.AUTO -> Color(0xFF4ADE80)
+                        }
+                        val afFg = when (coachMode) {
+                            CoachMode.OFF -> Color(0xFFB0B0B8)
+                            CoachMode.GUIDE -> Color(0xFF4ADE80)
+                            CoachMode.AUTO -> Color.Black
+                        }
+                        Surface(
+                            color = afBg,
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier
+                                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                .border(
+                                    1.dp,
+                                    if (coachMode == CoachMode.OFF) Color(0x33FFFFFF) else Color(0xFF4ADE80),
+                                    RoundedCornerShape(16.dp)
+                                )
+                                .clickable {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    val vals = CoachMode.entries
+                                    coachMode = vals[(vals.indexOf(coachMode) + 1) % vals.size]
+                                    toastMessage = when (coachMode) {
+                                        CoachMode.OFF -> "Auto-Frame OFF"
+                                        CoachMode.GUIDE -> "Auto-Frame Coach ON"
+                                        CoachMode.AUTO -> "AUTO SHOT: Score >=70 & hold 1.5s"
+                                    }
                                 }
+                        ) {
+                            Box(
+                                modifier = Modifier.padding(horizontal = 10.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = when (coachMode) {
+                                        CoachMode.OFF -> "AF OFF"
+                                        CoachMode.GUIDE -> "COACH"
+                                        CoachMode.AUTO -> "AUTO"
+                                    },
+                                    color = afFg,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 10.sp
+                                )
                             }
-                    ) {
-                        Text(
-                            text = when (coachMode) {
-                                CoachMode.OFF -> "COACH OFF"
-                                CoachMode.GUIDE -> "COACH"
-                                CoachMode.AUTO -> "AUTO SHOT"
-                            },
-                            color = coachFg,
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 11.sp,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
-                        )
-                    }
-
-                    // Center: Insta/Pinterest Gallery Frame Style
-                    Surface(
-                        color = if (frameStyle != FrameExportStyle.OFF) Color(0xFFFFB300) else Color(0xAA0E0E12),
-                        shape = RoundedCornerShape(18.dp),
-                        modifier = Modifier
-                            .border(
-                                1.dp,
-                                if (frameStyle != FrameExportStyle.OFF) Color(0xFFFFB300) else Color(0x33FFFFFF),
-                                RoundedCornerShape(18.dp)
-                            )
-                            .clickable {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                val vals = FrameExportStyle.entries
-                                frameStyle = vals[(vals.indexOf(frameStyle) + 1) % vals.size]
-                                toastMessage = "Frame: ${frameStyle.fullLabel}"
-                            }
-                    ) {
-                        Text(
-                            text = frameStyle.shortLabel,
-                            color = if (frameStyle != FrameExportStyle.OFF) Color.Black else Color.White,
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 11.sp,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
-                        )
-                    }
-
-                    // Right: Single TUNE Drawer Toggle
-                    Surface(
-                        color = if (showTuneDrawer) Color(0xFFFFB300) else Color(0xAA0E0E12),
-                        shape = RoundedCornerShape(18.dp),
-                        modifier = Modifier
-                            .border(
-                                1.dp,
-                                if (showTuneDrawer) Color(0xFFFFB300) else Color(0x33FFFFFF),
-                                RoundedCornerShape(18.dp)
-                            )
-                            .clickable {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                showTuneDrawer = !showTuneDrawer
-                            }
-                    ) {
-                        Text(
-                            text = if (showTuneDrawer) "DONE" else "TUNE",
-                            color = if (showTuneDrawer) Color.Black else Color.White,
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 11.sp,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
-                        )
+                        }
                     }
                 }
 
-                // Post-Capture Preview Pill (tapping opens PostCaptureFrameSheet; never blocks next shot)
+                // Post-Capture Preview Pill (non-blocking; tap opens PostCaptureFrameSheet)
                 if (showPostCapturePill && lastSavedPhoto != null && !showFrameSheet) {
                     PostCapturePreviewPill(
                         photo = lastSavedPhoto!!,
@@ -830,7 +1068,7 @@ private fun LiveCameraScreen(
                         modifier = Modifier
                             .align(Alignment.TopStart)
                             .statusBarsPadding()
-                            .padding(top = 60.dp, start = 16.dp)
+                            .padding(top = 66.dp, start = 14.dp)
                     )
                 }
 
@@ -841,7 +1079,7 @@ private fun LiveCameraScreen(
                         modifier = Modifier
                             .align(Alignment.TopEnd)
                             .statusBarsPadding()
-                            .padding(top = 60.dp, end = 16.dp)
+                            .padding(top = 66.dp, end = 14.dp)
                     )
                 }
 
@@ -851,11 +1089,11 @@ private fun LiveCameraScreen(
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
                         .navigationBarsPadding()
-                        .padding(bottom = 18.dp, start = 16.dp, end = 16.dp),
+                        .padding(bottom = if (isLandscape) 8.dp else 14.dp, start = 14.dp, end = 14.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     // Live SmartSceneryAnalyzer Hint + 0-100 Score Pill
-                    if (coachMode != CoachMode.OFF && !showTuneDrawer) {
+                    if (coachMode != CoachMode.OFF && !showProSheet) {
                         val arming = sceneryAnalysis.state == AutoShutterState.ARMING && sceneryAnalysis.isSteady
                         val highScore = sceneryAnalysis.totalScore >= 70 && !sceneryAnalysis.hasCutFace
                         val ready = arming || (highScore && sceneryAnalysis.isSteady)
@@ -879,7 +1117,7 @@ private fun LiveCameraScreen(
                             color = if (ready) Color(0xCC122818) else Color(0xBB101014),
                             shape = RoundedCornerShape(14.dp),
                             modifier = Modifier
-                                .padding(bottom = 8.dp)
+                                .padding(bottom = 6.dp)
                                 .border(
                                     1.dp,
                                     if (ready) Color(0xFF4ADE80) else Color(0x44FFFFFF),
@@ -897,33 +1135,39 @@ private fun LiveCameraScreen(
                         }
                     }
 
-                    // Single Clean TUNE Drawer (All Pro/Color Controls Tucked Away Until Needed)
-                    AnimatedVisibility(visible = showTuneDrawer) {
+                    // PRO Sheet (hidden by default; scrollable for portrait & landscape)
+                    AnimatedVisibility(visible = showProSheet) {
                         Surface(
-                            color = Color(0xE6101014),
+                            color = Color(0xEC101014),
                             shape = RoundedCornerShape(18.dp),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(bottom = 10.dp)
+                                .padding(bottom = 8.dp)
+                                .border(1.dp, Color(0x33FFFFFF), RoundedCornerShape(18.dp))
                         ) {
-                            Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
-                                // Tab Header: COLOR | CAMERA + Reset / Save
+                            Column(
+                                modifier = Modifier
+                                    .heightIn(max = if (isLandscape) 220.dp else 360.dp)
+                                    .verticalScroll(rememberScrollState())
+                                    .padding(horizontal = 14.dp, vertical = 10.dp)
+                            ) {
+                                // Tab Header: CAMERA | COLOR + Reset / Save / HW INFO
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        TuneTab.entries.forEach { tab ->
+                                        ProSheetTab.entries.forEach { tab ->
                                             MiniControlChip(
                                                 text = tab.label,
-                                                active = tuneTab == tab,
-                                                onClick = { tuneTab = tab }
+                                                active = proTab == tab,
+                                                onClick = { proTab = tab }
                                             )
                                         }
                                     }
 
-                                    if (tuneTab == TuneTab.GRADE) {
+                                    if (proTab == ProSheetTab.COLOR) {
                                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                             MiniControlChip(
                                                 text = "RESET",
@@ -948,17 +1192,24 @@ private fun LiveCameraScreen(
                                             )
                                         }
                                     } else {
-                                        MiniControlChip(
-                                            text = "HW INFO",
-                                            active = false,
-                                            onClick = { showProfiler = true }
-                                        )
+                                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            MiniControlChip(
+                                                text = "HW",
+                                                active = false,
+                                                onClick = { showProfiler = true }
+                                            )
+                                            MiniControlChip(
+                                                text = "CLOSE",
+                                                active = false,
+                                                onClick = { showProSheet = false }
+                                            )
+                                        }
                                     }
                                 }
 
                                 Spacer(modifier = Modifier.height(8.dp))
 
-                                if (tuneTab == TuneTab.GRADE) {
+                                if (proTab == ProSheetTab.COLOR) {
                                     GradeSliderRow("CONTRAST", activeGrade.contrast, 0.75f..1.35f, String.format(Locale.US, "%.2f", activeGrade.contrast)) {
                                         activeGrade = activeGrade.copy(contrast = it)
                                     }
@@ -975,10 +1226,10 @@ private fun LiveCameraScreen(
                                         activeGrade = activeGrade.copy(vignette = it)
                                     }
                                 } else {
-                                    // Exposure (EV) Slider
+                                    // Exposure (EV) Slider + 0 reset
                                     Row(
                                         verticalAlignment = Alignment.CenterVertically,
-                                        modifier = Modifier.fillMaxWidth().height(30.dp)
+                                        modifier = Modifier.fillMaxWidth()
                                     ) {
                                         Text(
                                             text = "EV $evDisplay",
@@ -986,7 +1237,7 @@ private fun LiveCameraScreen(
                                             fontFamily = FontFamily.Monospace,
                                             fontWeight = FontWeight.Bold,
                                             fontSize = 10.sp,
-                                            modifier = Modifier.width(62.dp)
+                                            modifier = Modifier.width(64.dp)
                                         )
                                         Slider(
                                             value = camState.evIndex.toFloat(),
@@ -1000,62 +1251,158 @@ private fun LiveCameraScreen(
                                             modifier = Modifier.weight(1f)
                                         )
                                         MiniControlChip(
-                                            text = "0",
-                                            active = false,
+                                            text = "0 EV",
+                                            active = camState.evIndex == 0,
                                             onClick = { controller.setExposureCompensation(0) }
                                         )
                                     }
 
-                                    Spacer(modifier = Modifier.height(6.dp))
-
-                                    // Torch + Grid + Assist Overlay
+                                    // JPEG Quality Slider (default 97, no bitrate since photo-only)
                                     Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.fillMaxWidth()
                                     ) {
-                                        if (!isFront) {
-                                            MiniControlChip(
-                                                text = if (proConfig.torchOn) "TORCH ON" else "TORCH",
-                                                active = proConfig.torchOn,
-                                                onClick = { applyProConfig(proConfig.copy(torchOn = !proConfig.torchOn)) }
-                                            )
-                                        }
-                                        MiniControlChip(
-                                            text = if (showGrid) "GRID ON" else "GRID",
-                                            active = showGrid,
-                                            onClick = { showGrid = !showGrid }
+                                        Text(
+                                            text = "JPG ${proConfig.jpegQuality}%",
+                                            color = Color(0xFFFFB300),
+                                            fontFamily = FontFamily.Monospace,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 10.sp,
+                                            modifier = Modifier.width(64.dp)
+                                        )
+                                        Slider(
+                                            value = proConfig.jpegQuality.toFloat(),
+                                            onValueChange = { q ->
+                                                applyProConfig(proConfig.copy(jpegQuality = q.roundToInt().coerceIn(80, 100)))
+                                            },
+                                            valueRange = 80f..100f,
+                                            colors = SliderDefaults.colors(
+                                                thumbColor = Color(0xFFFFB300),
+                                                activeTrackColor = Color(0xFFFFB300),
+                                                inactiveTrackColor = Color(0x44FFFFFF)
+                                            ),
+                                            modifier = Modifier.weight(1f)
                                         )
                                         MiniControlChip(
-                                            text = "ASSIST: ${assistMode.label}",
-                                            active = assistMode != AssistOverlayMode.OFF,
-                                            onClick = {
-                                                val vals = AssistOverlayMode.entries
-                                                assistMode = vals[(vals.indexOf(assistMode) + 1) % vals.size]
-                                            }
-                                        )
-                                        MiniControlChip(
-                                            text = if (showHistogram) "HIST ON" else "HIST",
-                                            active = showHistogram,
-                                            onClick = { showHistogram = !showHistogram }
+                                            text = "97%",
+                                            active = proConfig.jpegQuality == 97,
+                                            onClick = { applyProConfig(proConfig.copy(jpegQuality = 97)) }
                                         )
                                     }
 
                                     Spacer(modifier = Modifier.height(6.dp))
 
-                                    // White Balance
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                    // Independent Assist Toggles + Live Histogram
+                                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        item {
+                                            MiniControlChip(
+                                                text = "ZEBRA",
+                                                active = zebrasEnabled,
+                                                onClick = { zebrasEnabled = !zebrasEnabled }
+                                            )
+                                        }
+                                        item {
+                                            MiniControlChip(
+                                                text = "PEAK",
+                                                active = peakingEnabled,
+                                                onClick = { peakingEnabled = !peakingEnabled }
+                                            )
+                                        }
+                                        item {
+                                            MiniControlChip(
+                                                text = "FALSE CLR",
+                                                active = falseColorEnabled,
+                                                onClick = { falseColorEnabled = !falseColorEnabled }
+                                            )
+                                        }
+                                        item {
+                                            MiniControlChip(
+                                                text = "HIST",
+                                                active = showHistogram,
+                                                onClick = { showHistogram = !showHistogram }
+                                            )
+                                        }
+                                    }
+
+                                    Spacer(modifier = Modifier.height(6.dp))
+
+                                    // Guides: 2.39:1, 4:5, 1:1, 3x3 Grid
+                                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        item {
+                                            MiniControlChip(
+                                                text = "3x3 GRID",
+                                                active = showGrid,
+                                                onClick = { showGrid = !showGrid }
+                                            )
+                                        }
+                                        items(AspectGuide.entries.filter { it != AspectGuide.OFF }) { g ->
+                                            MiniControlChip(
+                                                text = g.label,
+                                                active = aspectGuide == g,
+                                                onClick = {
+                                                    aspectGuide = if (aspectGuide == g) AspectGuide.OFF else g
+                                                }
+                                            )
+                                        }
+                                    }
+
+                                    Spacer(modifier = Modifier.height(6.dp))
+
+                                    // AE/AF Lock + Torch + WB Lock + Flicker
+                                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        item {
+                                            MiniControlChip(
+                                                text = if (camState.aeAfLocked) "AE/AF LOCKED" else "AE/AF LOCK",
+                                                active = camState.aeAfLocked,
+                                                onClick = {
+                                                    val nextLock = !camState.aeAfLocked
+                                                    controller.setAeAfLocked(nextLock)
+                                                    toastMessage = if (nextLock) "AE/AF LOCKED" else "AE/AF UNLOCKED"
+                                                }
+                                            )
+                                        }
+                                        if (!isFront) {
+                                            item {
+                                                MiniControlChip(
+                                                    text = if (proConfig.torchOn) "TORCH ON" else "TORCH",
+                                                    active = proConfig.torchOn,
+                                                    onClick = { applyProConfig(proConfig.copy(torchOn = !proConfig.torchOn)) }
+                                                )
+                                            }
+                                        }
+                                        item {
+                                            MiniControlChip(
+                                                text = if (proConfig.wbLocked) "WB LOCK" else "WB AUTO",
+                                                active = proConfig.wbLocked,
+                                                onClick = { applyProConfig(proConfig.copy(wbLocked = !proConfig.wbLocked)) }
+                                            )
+                                        }
+                                        items(FlickerPreset.entries) { f ->
+                                            MiniControlChip(
+                                                text = f.label,
+                                                active = proConfig.flicker == f,
+                                                onClick = { applyProConfig(proConfig.copy(flicker = f)) }
+                                            )
+                                        }
+                                    }
+
+                                    Spacer(modifier = Modifier.height(6.dp))
+
+                                    // White Balance Presets
+                                    LazyRow(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        Text(
-                                            text = "WB",
-                                            color = Color(0xFF9E9EA8),
-                                            fontFamily = FontFamily.Monospace,
-                                            fontSize = 10.sp,
-                                            modifier = Modifier.width(24.dp)
-                                        )
-                                        WhiteBalancePreset.entries.forEach { wb ->
+                                        item {
+                                            Text(
+                                                text = "WB",
+                                                color = Color(0xFF9E9EA8),
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = 10.sp,
+                                                modifier = Modifier.padding(end = 2.dp)
+                                            )
+                                        }
+                                        items(WhiteBalancePreset.entries) { wb ->
                                             MiniControlChip(
                                                 text = wb.label,
                                                 active = proConfig.wbPreset == wb,
@@ -1068,86 +1415,103 @@ private fun LiveCameraScreen(
                         }
                     }
 
-                    // Film Looks & Imported .CUBE Strip
-                    LazyRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        contentPadding = PaddingValues(horizontal = 4.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(bottom = 8.dp)
-                    ) {
-                        items(presets, key = { it.id }) { preset ->
-                            val isSelected = activeCubeLut == null && activeGrade.id == preset.id
-                            Surface(
-                                color = if (isSelected) Color(0xFFFFB300) else Color(0xAA14141A),
-                                shape = RoundedCornerShape(14.dp),
-                                modifier = Modifier
-                                    .border(
-                                        1.dp,
-                                        if (isSelected) Color(0xFFFFB300) else Color(0x33FFFFFF),
-                                        RoundedCornerShape(14.dp)
-                                    )
-                                    .clickable {
-                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        activeCubeLut = null
-                                        activeGrade = preset
+                    // Film Looks & Imported .CUBE Strip (toggleable via LOOK button or LUT chip)
+                    AnimatedVisibility(visible = showLookPicker) {
+                        LazyRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            contentPadding = PaddingValues(horizontal = 4.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 8.dp)
+                        ) {
+                            items(presets, key = { it.id }) { preset ->
+                                val isSelected = activeCubeLut == null && activeGrade.id == preset.id
+                                Surface(
+                                    color = if (isSelected) Color(0xFFFFB300) else Color(0xAA14141A),
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier
+                                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                        .border(
+                                            1.dp,
+                                            if (isSelected) Color(0xFFFFB300) else Color(0x33FFFFFF),
+                                            RoundedCornerShape(14.dp)
+                                        )
+                                        .clickable {
+                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            activeCubeLut = null
+                                            activeGrade = preset
+                                        }
+                                ) {
+                                    Box(
+                                        modifier = Modifier.padding(horizontal = 12.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = preset.name,
+                                            color = if (isSelected) Color.Black else Color.White,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 10.sp
+                                        )
                                     }
-                            ) {
-                                Text(
-                                    text = preset.name,
-                                    color = if (isSelected) Color.Black else Color.White,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 10.sp,
-                                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)
-                                )
+                                }
                             }
-                        }
-                        items(cubeLuts, key = { it.id }) { lut ->
-                            val isSelected = activeCubeLut?.id == lut.id
-                            Surface(
-                                color = if (isSelected) Color(0xFF4ADE80) else Color(0xAA141E18),
-                                shape = RoundedCornerShape(14.dp),
-                                modifier = Modifier
-                                    .border(
-                                        1.dp,
-                                        if (isSelected) Color(0xFF4ADE80) else Color(0x554ADE80),
-                                        RoundedCornerShape(14.dp)
-                                    )
-                                    .clickable {
-                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        activeCubeLut = lut
+                            items(cubeLuts, key = { it.id }) { lut ->
+                                val isSelected = activeCubeLut?.id == lut.id
+                                Surface(
+                                    color = if (isSelected) Color(0xFF4ADE80) else Color(0xAA141E18),
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier
+                                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                        .border(
+                                            1.dp,
+                                            if (isSelected) Color(0xFF4ADE80) else Color(0x554ADE80),
+                                            RoundedCornerShape(14.dp)
+                                        )
+                                        .clickable {
+                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            activeCubeLut = lut
+                                        }
+                                ) {
+                                    Box(
+                                        modifier = Modifier.padding(horizontal = 12.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = "3D ${lut.name}",
+                                            color = if (isSelected) Color.Black else Color(0xFF4ADE80),
+                                            fontFamily = FontFamily.Monospace,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 10.sp
+                                        )
                                     }
-                            ) {
-                                Text(
-                                    text = "3D ${lut.name}",
-                                    color = if (isSelected) Color.Black else Color(0xFF4ADE80),
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 10.sp,
-                                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)
-                                )
+                                }
                             }
-                        }
-                        item(key = "import_cube_btn") {
-                            Surface(
-                                color = Color(0xAA181822),
-                                shape = RoundedCornerShape(14.dp),
-                                modifier = Modifier
-                                    .border(1.dp, Color(0x88FFB300), RoundedCornerShape(14.dp))
-                                    .clickable {
-                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        cubePicker.launch(arrayOf("*/*"))
+                            item(key = "import_cube_btn") {
+                                Surface(
+                                    color = Color(0xAA181822),
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier
+                                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                        .border(1.dp, Color(0x88FFB300), RoundedCornerShape(14.dp))
+                                        .clickable {
+                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            cubePicker.launch(arrayOf("*/*"))
+                                        }
+                                ) {
+                                    Box(
+                                        modifier = Modifier.padding(horizontal = 12.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = "+ .CUBE",
+                                            color = Color(0xFFFFB300),
+                                            fontFamily = FontFamily.Monospace,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 10.sp
+                                        )
                                     }
-                            ) {
-                                Text(
-                                    text = "+ .CUBE",
-                                    color = Color(0xFFFFB300),
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 10.sp,
-                                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)
-                                )
+                                }
                             }
                         }
                     }
@@ -1176,31 +1540,27 @@ private fun LiveCameraScreen(
 
                     Spacer(modifier = Modifier.height(4.dp))
 
-                    // Smooth Spring-Sliding Lens Bar
-                    Box(
-                        modifier = Modifier.height(44.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        if (!isFront && lensSlots.isNotEmpty()) {
-                            SlidingLensBar(
-                                slots = lensSlots,
-                                selectedIndex = selectedSlotIndex,
-                                onSelect = { slot ->
-                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    requestCameraChange(slot.cameraId, slot.zoom)
-                                }
-                            )
-                        }
+                    // Lens Selector above the Shutter (all >=48dp touch targets)
+                    if (!isFront && lensSlots.isNotEmpty()) {
+                        SlidingLensBar(
+                            slots = lensSlots,
+                            selectedIndex = selectedSlotIndex,
+                            onSelect = { slot ->
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                requestCameraChange(slot.cameraId, slot.zoom)
+                            }
+                        )
                     }
 
-                    Spacer(modifier = Modifier.height(14.dp))
+                    Spacer(modifier = Modifier.height(10.dp))
 
-                    // Bottom Action Row: VIEW • SHUTTER • FLIP
+                    // Bottom Action Row: Gallery(VIEW) • LOOK • SHUTTER(with 1.5s arc) • FLIP • PRO
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceEvenly,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        // Gallery / VIEW button (>=48dp)
                         Box(
                             modifier = Modifier
                                 .size(50.dp)
@@ -1234,10 +1594,37 @@ private fun LiveCameraScreen(
                             }
                         }
 
+                        // Look Picker toggle (>=48dp)
+                        Box(
+                            modifier = Modifier
+                                .size(50.dp)
+                                .clip(CircleShape)
+                                .background(if (showLookPicker) Color(0xFFFFB300) else Color(0xAA18181E))
+                                .border(
+                                    1.5.dp,
+                                    if (showLookPicker || !activeGrade.isIdentity() || activeCubeLut != null) Color(0xFFFFB300) else Color(0x55FFFFFF),
+                                    CircleShape
+                                )
+                                .clickable {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    showLookPicker = !showLookPicker
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "LOOK",
+                                color = if (showLookPicker) Color.Black else Color.White,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 10.sp
+                            )
+                        }
+
+                        // Main Shutter Button with 1.5s Auto-Shutter Ring
                         val shutterRingColor = when {
                             camState.isCapturing -> Color(0xFFFFB300)
                             coachMode == CoachMode.AUTO -> Color(0xFF4ADE80)
-                            !activeGrade.isIdentity() || activeCubeLut != null || frameStyle != FrameExportStyle.OFF -> Color(0xFFFFB300)
+                            !activeGrade.isIdentity() || activeCubeLut != null -> Color(0xFFFFB300)
                             else -> Color.White
                         }
                         Box(
@@ -1292,6 +1679,7 @@ private fun LiveCameraScreen(
                             }
                         }
 
+                        // Camera Flip (>=48dp)
                         Box(
                             modifier = Modifier
                                 .size(50.dp)
@@ -1313,6 +1701,32 @@ private fun LiveCameraScreen(
                                 fontSize = 10.sp
                             )
                         }
+
+                        // Dedicated PRO Button (>=48dp)
+                        Box(
+                            modifier = Modifier
+                                .size(50.dp)
+                                .clip(CircleShape)
+                                .background(if (showProSheet) Color(0xFFFFB300) else Color(0xAA18181E))
+                                .border(
+                                    1.5.dp,
+                                    if (showProSheet) Color(0xFFFFB300) else Color(0x66FFFFFF),
+                                    CircleShape
+                                )
+                                .clickable {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    showProSheet = !showProSheet
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "PRO",
+                                color = if (showProSheet) Color.Black else Color(0xFFFFB300),
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 10.sp
+                            )
+                        }
                     }
                 }
             }
@@ -1321,7 +1735,7 @@ private fun LiveCameraScreen(
         if (showFrameSheet) {
             PostCaptureFrameSheet(
                 initialPhoto = frameSheetInitialPhoto,
-                initialStyle = frameStyle,
+                initialStyle = FrameExportStyle.OFF,
                 onExported = { exported ->
                     toastMessage = "Exported ${exported.fileName} (${exported.sizeKb} KB)"
                 },
@@ -1338,7 +1752,7 @@ private fun LiveCameraScreen(
 @Composable
 private fun FramingCoachOverlay(
     showGrid: Boolean,
-    frameStyle: FrameExportStyle,
+    aspectGuide: AspectGuide,
     coachMode: CoachMode,
     telemetry: FramingTelemetry,
     modifier: Modifier = Modifier
@@ -1347,9 +1761,9 @@ private fun FramingCoachOverlay(
         val w = size.width
         val h = size.height
         val cx = w * 0.5f
-        val cy = h * 0.46f
+        val cy = h * 0.48f
 
-        // 1. Subtle Rule of Thirds Grid
+        // 1. Subtle 3x3 Rule of Thirds Grid
         if (showGrid) {
             val gridColor = Color(0x38FFFFFF)
             val x1 = w / 3f; val x2 = w * 2f / 3f
@@ -1360,24 +1774,41 @@ private fun FramingCoachOverlay(
             drawLine(gridColor, Offset(0f, y2), Offset(w, y2), strokeWidth = 1.2f)
         }
 
-        // 2. Subtle 4:5 Safe Frame Lines when Insta 4:5 Frame is enabled
-        if (frameStyle == FrameExportStyle.WHITE_4_5 || frameStyle == FrameExportStyle.DARK_4_5) {
-            val targetH = w * (5f / 4f)
-            if (targetH < h) {
-                val bar = (h - targetH) * 0.5f
-                val borderCol = Color(0x66FFB300)
-                drawLine(borderCol, Offset(0f, bar), Offset(w, bar), strokeWidth = 1.5f)
-                drawLine(borderCol, Offset(0f, h - bar), Offset(w, h - bar), strokeWidth = 1.5f)
+        // 2. Centered Aspect Guide (2.39:1, 4:5, 1:1)
+        val targetRatio = aspectGuide.ratio
+        if (targetRatio != null && w > 1f && h > 1f) {
+            val effectiveRatio = if (aspectGuide == AspectGuide.CINEMA_2_39 || w > h) {
+                targetRatio
+            } else {
+                targetRatio
             }
+            val viewRatio = w / h
+            val boxW: Float
+            val boxH: Float
+            if (effectiveRatio > viewRatio) {
+                boxW = w * 0.96f
+                boxH = boxW / effectiveRatio
+            } else {
+                boxH = h * 0.86f
+                boxW = min(w * 0.96f, boxH * effectiveRatio)
+            }
+            val left = (w - boxW) * 0.5f
+            val top = (h - boxH) * 0.5f
+            val guideColor = Color(0xAAFFB300)
+            drawRect(
+                color = guideColor,
+                topLeft = Offset(left, top),
+                size = Size(boxW, boxH),
+                style = Stroke(width = 1.8f)
+            )
         }
 
-        // 3. Live Horizon Level / Flat-Lay Bullseye Coach
+        // 3. Visual-Only Horizon Level / Flat-Lay Bullseye
         if (coachMode != CoachMode.OFF) {
             val levelColor = if (telemetry.isLevel) Color(0xFF4ADE80) else Color(0xCCFFFFFF)
             val accentColor = if (telemetry.isLevel && telemetry.isSteady) Color(0xFF4ADE80) else Color(0xFFFFB300)
 
             if (telemetry.isFlatLay) {
-                // Overhead Flat-Lay Bullseye
                 val targetR = 26f
                 drawCircle(
                     color = levelColor,
@@ -1389,11 +1820,9 @@ private fun FramingCoachOverlay(
                 val by = cy - telemetry.flatOffsetY * 85f
                 drawCircle(color = accentColor, radius = 10f, center = Offset(bx, by))
             } else {
-                // Fixed Center Reference Ticks
                 drawLine(Color(0x88FFFFFF), Offset(cx - 72f, cy), Offset(cx - 48f, cy), strokeWidth = 2.2f, cap = StrokeCap.Round)
                 drawLine(Color(0x88FFFFFF), Offset(cx + 48f, cy), Offset(cx + 72f, cy), strokeWidth = 2.2f, cap = StrokeCap.Round)
 
-                // Live Rotating Horizon Line (visual-only)
                 rotate(degrees = telemetry.rollErrorDeg, pivot = Offset(cx, cy)) {
                     drawLine(
                         color = levelColor,
@@ -1412,17 +1841,23 @@ private fun FramingCoachOverlay(
 private fun MiniControlChip(text: String, active: Boolean, onClick: () -> Unit) {
     Surface(
         color = if (active) Color(0xFFFFB300) else Color(0x28FFFFFF),
-        shape = RoundedCornerShape(7.dp),
-        modifier = Modifier.clickable(onClick = onClick)
+        shape = RoundedCornerShape(10.dp),
+        modifier = Modifier
+            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+            .clickable(onClick = onClick)
     ) {
-        Text(
-            text = text,
-            color = if (active) Color.Black else Color.White,
-            fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.Bold,
-            fontSize = 9.sp,
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
-        )
+        Box(
+            modifier = Modifier.padding(horizontal = 10.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = text,
+                color = if (active) Color.Black else Color.White,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold,
+                fontSize = 10.sp
+            )
+        }
     }
 }
 
@@ -1438,7 +1873,7 @@ private fun GradeSliderRow(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .fillMaxWidth()
-            .height(28.dp)
+            .heightIn(min = 36.dp)
     ) {
         Text(
             text = label,
@@ -1463,7 +1898,7 @@ private fun GradeSliderRow(
             color = Color(0xFFFFB300),
             fontFamily = FontFamily.Monospace,
             fontSize = 10.sp,
-            modifier = Modifier.width(38.dp)
+            modifier = Modifier.width(40.dp)
         )
     }
 }
@@ -1474,8 +1909,8 @@ private fun SlidingLensBar(
     selectedIndex: Int,
     onSelect: (LensBarSlot) -> Unit
 ) {
-    val slotWidth = 52.dp
-    val slotHeight = 34.dp
+    val slotWidth = 54.dp
+    val slotHeight = 48.dp
     val slotGap = 4.dp
     val stepWidth = slotWidth + slotGap
 
@@ -1489,7 +1924,7 @@ private fun SlidingLensBar(
         color = Color(0xAA121216),
         shape = CircleShape
     ) {
-        Box(modifier = Modifier.padding(horizontal = 5.dp, vertical = 5.dp)) {
+        Box(modifier = Modifier.padding(horizontal = 4.dp, vertical = 3.dp)) {
             Box(
                 modifier = Modifier
                     .offset(x = indicatorOffset)
@@ -1592,7 +2027,10 @@ private fun ProfilerOverlay(profile: DeviceProfile, onClose: () -> Unit) {
                 fontWeight = FontWeight.Bold,
                 fontSize = 15.sp
             )
-            TextButton(onClick = onClose) {
+            TextButton(
+                onClick = onClose,
+                modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+            ) {
                 Text("CLOSE", color = Color.White, fontFamily = FontFamily.Monospace)
             }
         }

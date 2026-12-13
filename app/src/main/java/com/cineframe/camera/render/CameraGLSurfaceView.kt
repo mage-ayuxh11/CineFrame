@@ -61,14 +61,20 @@ class CameraGLSurfaceView(
         grade: ColorGradeParams,
         cubeLut: CubeLutData?,
         distortionK: Float,
-        assistMode: AssistOverlayMode,
+        peakingEnabled: Boolean,
+        zebrasEnabled: Boolean,
+        falseColorEnabled: Boolean,
         zebraThreshold: Float,
         peakingR: Float,
         peakingG: Float,
         peakingB: Float
     ) {
+        var flags = 0
+        if (peakingEnabled) flags = flags or PassthroughShader.ASSIST_PEAKING
+        if (zebrasEnabled) flags = flags or PassthroughShader.ASSIST_ZEBRAS
+        if (falseColorEnabled) flags = flags or PassthroughShader.ASSIST_FALSE_COLOR
         queueEvent {
-            renderer.setVisualState(grade, cubeLut, distortionK, assistMode, zebraThreshold, peakingR, peakingG, peakingB)
+            renderer.setVisualState(grade, cubeLut, distortionK, flags, zebraThreshold, peakingR, peakingG, peakingB)
         }
     }
 
@@ -88,12 +94,20 @@ class CameraGLSurfaceView(
         queueEvent { renderer.setDeviceRotation(degrees) }
     }
 
+    fun setDisplayRotation(degrees: Int) {
+        queueEvent { renderer.setDisplayRotation(degrees) }
+    }
+
     fun setOnReadbackFrameListener(listener: ((ReadbackFrame, onDone: () -> Unit) -> Unit)?) {
         queueEvent { renderer.setOnReadbackFrameListener(listener) }
     }
 
     fun setOnHistogramListener(listener: ((RgbHistogram) -> Unit)?) {
         queueEvent { renderer.setOnHistogramListener(listener) }
+    }
+
+    fun setOnFpsListener(listener: ((Int) -> Unit)?) {
+        queueEvent { renderer.setOnFpsListener(listener) }
     }
 
     fun beginLensTransition(generation: Int) {
@@ -142,6 +156,8 @@ private class CameraGLRenderer(
     private var texelY: Float = 1f / 1440f
     private var uprightCamWidth: Int = 3
     private var uprightCamHeight: Int = 4
+    private var naturalPortraitWidth: Int = 3
+    private var naturalPortraitHeight: Int = 4
     private var pendingUprightWidth: Int? = null
     private var pendingUprightHeight: Int? = null
     private var scaleX: Float = 1f
@@ -149,12 +165,16 @@ private class CameraGLRenderer(
 
     private var activeGrade: ColorGradeParams = ColorGradeEngine.BUILTIN_PRESETS.first()
     private var distortionK: Float = 0f
-    private var assistMode: AssistOverlayMode = AssistOverlayMode.OFF
+    private var assistFlags: Int = 0
     private var zebraThreshold: Float = 0.85f
     private var peakingR: Float = 1f
     private var peakingG: Float = 0.15f
     private var peakingB: Float = 0.15f
     private var verifyDrawNextFrame: Boolean = false
+
+    private var fpsListener: ((Int) -> Unit)? = null
+    private var fpsFrameCount: Int = 0
+    private var fpsWindowStartMs: Long = 0L
 
     private var veilState = VeilState.LIVE
     private var stateStartMs: Long = 0L
@@ -168,6 +188,7 @@ private class CameraGLRenderer(
     private var autoFrameEnabled: Boolean = false
     private var isFrontCamera: Boolean = false
     private var deviceRotationDegrees: Int = 0
+    private var displayRotationDegrees: Int = 0
     private var readbackListener: ((ReadbackFrame, onDone: () -> Unit) -> Unit)? = null
     private val readbackInFlight = AtomicBoolean(false)
     private var readbackFboId: Int = 0
@@ -254,7 +275,7 @@ private class CameraGLRenderer(
         grade: ColorGradeParams,
         cubeLut: CubeLutData?,
         distortion: Float,
-        assist: AssistOverlayMode,
+        assistMask: Int,
         zebra: Float,
         pR: Float,
         pG: Float,
@@ -265,11 +286,11 @@ private class CameraGLRenderer(
             pendingCubeLut = cubeLut
             lutDirty = true
         }
-        if (assistMode != assist || lutDirty) {
+        if (assistFlags != assistMask || lutDirty) {
             verifyDrawNextFrame = true
         }
         distortionK = distortion
-        assistMode = assist
+        assistFlags = assistMask
         zebraThreshold = zebra
         peakingR = pR
         peakingG = pG
@@ -306,12 +327,24 @@ private class CameraGLRenderer(
         deviceRotationDegrees = degrees
     }
 
+    fun setDisplayRotation(degrees: Int) {
+        val normalized = ((degrees % 360) + 360) % 360
+        if (displayRotationDegrees == normalized) return
+        displayRotationDegrees = normalized
+        applyOrientationToDimensions()
+        requestRenderCallback()
+    }
+
     fun setOnReadbackFrameListener(listener: ((ReadbackFrame, onDone: () -> Unit) -> Unit)?) {
         readbackListener = listener
     }
 
     fun setOnHistogramListener(listener: ((RgbHistogram) -> Unit)?) {
         histogramListener = listener
+    }
+
+    fun setOnFpsListener(listener: ((Int) -> Unit)?) {
+        fpsListener = listener
     }
 
     fun beginLensTransition(generation: Int) {
@@ -388,17 +421,29 @@ private class CameraGLRenderer(
                 st.getTransformMatrix(stMatrix)
                 hasFirstFrame = true
 
+                // Measure live camera frame rate for top status pill
+                if (fpsWindowStartMs == 0L) {
+                    fpsWindowStartMs = now
+                    fpsFrameCount = 0
+                }
+                fpsFrameCount++
+                val fpsElapsed = now - fpsWindowStartMs
+                if (fpsElapsed >= 500L) {
+                    val fps = ((fpsFrameCount * 1000f) / fpsElapsed.toFloat()).roundToInt().coerceIn(1, 120)
+                    fpsWindowStartMs = now
+                    fpsFrameCount = 0
+                    fpsListener?.invoke(fps)
+                }
+
                 if (sessionAccepted) {
                     val pw = pendingUprightWidth
                     val ph = pendingUprightHeight
                     if (pw != null && ph != null) {
-                        uprightCamWidth = pw
-                        uprightCamHeight = ph
-                        texelX = 1f / pw.coerceAtLeast(1).toFloat()
-                        texelY = 1f / ph.coerceAtLeast(1).toFloat()
+                        naturalPortraitWidth = pw
+                        naturalPortraitHeight = ph
                         pendingUprightWidth = null
                         pendingUprightHeight = null
-                        recomputeFitScale()
+                        applyOrientationToDimensions()
                     }
 
                     if (veilState == VeilState.DIMMING || veilState == VeilState.WAITING_NEW_FRAME) {
@@ -462,13 +507,14 @@ private class CameraGLRenderer(
             scaleY = scaleY,
             flipX = 1f,
             flipY = 1f,
+            displayRotationDegrees = displayRotationDegrees,
             enableGrading = true,
             brightness = brightness,
             distortionK = distortionK,
             texelX = texelX,
             texelY = texelY,
             grade = activeGrade,
-            assistMode = assistMode,
+            assistFlags = assistFlags,
             zebraThreshold = zebraThreshold,
             peakingR = peakingR,
             peakingG = peakingG,
@@ -476,8 +522,8 @@ private class CameraGLRenderer(
         )
         if (verifyDrawNextFrame) {
             verifyDrawNextFrame = false
-            val err = PassthroughShader.checkGlError("draw(assist=${assistMode.label},hasLut=${uploadedLutSize >= 2})")
-            Log.i(TAG, "preview draw assist=${assistMode.label} hasLut=${uploadedLutSize >= 2} glErr=0x${Integer.toHexString(err)}")
+            val err = PassthroughShader.checkGlError("draw(assist=$assistFlags,hasLut=${uploadedLutSize >= 2})")
+            Log.i(TAG, "preview draw assist=$assistFlags hasLut=${uploadedLutSize >= 2} glErr=0x${Integer.toHexString(err)}")
         }
 
         // 2. Async ungraded 480x360 FBO+PBO readback (only when Auto-Frame is on)
@@ -557,13 +603,14 @@ private class CameraGLRenderer(
                 scaleY = 1f,
                 flipX = if (isFrontCamera) -1f else 1f,
                 flipY = -1f,
+                displayRotationDegrees = displayRotationDegrees,
                 enableGrading = false,
                 brightness = 1f,
                 distortionK = 0f,
                 texelX = texelX,
                 texelY = texelY,
                 grade = activeGrade,
-                assistMode = AssistOverlayMode.OFF,
+                assistFlags = 0,
                 zebraThreshold = zebraThreshold,
                 peakingR = peakingR,
                 peakingG = peakingG,
@@ -619,13 +666,14 @@ private class CameraGLRenderer(
                 scaleY = 1f,
                 flipX = 1f,
                 flipY = -1f,
+                displayRotationDegrees = displayRotationDegrees,
                 enableGrading = true,
                 brightness = 1f,
                 distortionK = distortionK,
                 texelX = texelX,
                 texelY = texelY,
                 grade = activeGrade,
-                assistMode = AssistOverlayMode.OFF,
+                assistFlags = 0,
                 zebraThreshold = zebraThreshold,
                 peakingR = peakingR,
                 peakingG = peakingG,
@@ -830,12 +878,23 @@ private class CameraGLRenderer(
             pendingUprightWidth = targetW
             pendingUprightHeight = targetH
         } else {
-            uprightCamWidth = targetW
-            uprightCamHeight = targetH
-            texelX = 1f / targetW.toFloat()
-            texelY = 1f / targetH.toFloat()
-            recomputeFitScale()
+            naturalPortraitWidth = targetW
+            naturalPortraitHeight = targetH
+            applyOrientationToDimensions()
         }
+    }
+
+    private fun applyOrientationToDimensions() {
+        if (displayRotationDegrees == 90 || displayRotationDegrees == 270) {
+            uprightCamWidth = naturalPortraitHeight.coerceAtLeast(1)
+            uprightCamHeight = naturalPortraitWidth.coerceAtLeast(1)
+        } else {
+            uprightCamWidth = naturalPortraitWidth.coerceAtLeast(1)
+            uprightCamHeight = naturalPortraitHeight.coerceAtLeast(1)
+        }
+        texelX = 1f / uprightCamWidth.toFloat()
+        texelY = 1f / uprightCamHeight.toFloat()
+        recomputeFitScale()
     }
 
     private fun recomputeFitScale() {

@@ -26,6 +26,7 @@ class PassthroughShader {
     private var stMatrixHandle: Int = 0
     private var scaleHandle: Int = 0
     private var flipHandle: Int = 0
+    private var displayRotHandle: Int = 0
     private var enableGradingHandle: Int = 0
     private var brightnessHandle: Int = 0
     private var distortionHandle: Int = 0
@@ -38,7 +39,7 @@ class PassthroughShader {
     private var shadowTintHandle: Int = 0
     private var highlightTintHandle: Int = 0
     private var vignetteHandle: Int = 0
-    private var assistModeHandle: Int = 0
+    private var assistFlagsHandle: Int = 0
     private var zebraThresholdHandle: Int = 0
     private var peakingColorHandle: Int = 0
     private var hasLutHandle: Int = 0
@@ -107,6 +108,7 @@ class PassthroughShader {
         stMatrixHandle = GLES32.glGetUniformLocation(programId, "uStMatrix")
         scaleHandle = GLES32.glGetUniformLocation(programId, "uScale")
         flipHandle = GLES32.glGetUniformLocation(programId, "uFlip")
+        displayRotHandle = GLES32.glGetUniformLocation(programId, "uDisplayRot")
         enableGradingHandle = GLES32.glGetUniformLocation(programId, "uEnableGrading")
         brightnessHandle = GLES32.glGetUniformLocation(programId, "uBrightness")
         distortionHandle = GLES32.glGetUniformLocation(programId, "uDistortionK")
@@ -119,7 +121,7 @@ class PassthroughShader {
         shadowTintHandle = GLES32.glGetUniformLocation(programId, "uShadowTint")
         highlightTintHandle = GLES32.glGetUniformLocation(programId, "uHighlightTint")
         vignetteHandle = GLES32.glGetUniformLocation(programId, "uVignette")
-        assistModeHandle = GLES32.glGetUniformLocation(programId, "uAssistMode")
+        assistFlagsHandle = GLES32.glGetUniformLocation(programId, "uAssistFlags")
         zebraThresholdHandle = GLES32.glGetUniformLocation(programId, "uZebraThreshold")
         peakingColorHandle = GLES32.glGetUniformLocation(programId, "uPeakingColor")
         hasLutHandle = GLES32.glGetUniformLocation(programId, "uHasLut")
@@ -139,13 +141,14 @@ class PassthroughShader {
         scaleY: Float,
         flipX: Float = 1f,
         flipY: Float = 1f,
+        displayRotationDegrees: Int = 0,
         enableGrading: Boolean = true,
         brightness: Float,
         distortionK: Float,
         texelX: Float,
         texelY: Float,
         grade: ColorGradeParams,
-        assistMode: AssistOverlayMode,
+        assistFlags: Int,
         zebraThreshold: Float,
         peakingR: Float,
         peakingG: Float,
@@ -169,6 +172,8 @@ class PassthroughShader {
         GLES32.glUniformMatrix4fv(stMatrixHandle, 1, false, stMatrix, 0)
         GLES32.glUniform2f(scaleHandle, scaleX, scaleY)
         GLES32.glUniform2f(flipHandle, flipX, flipY)
+        val rotQuadrants = (((displayRotationDegrees % 360) + 360) % 360) / 90
+        GLES32.glUniform1i(displayRotHandle, rotQuadrants)
         GLES32.glUniform1f(enableGradingHandle, if (enableGrading) 1f else 0f)
         GLES32.glUniform1f(brightnessHandle, brightness)
         GLES32.glUniform1f(distortionHandle, distortionK)
@@ -183,7 +188,7 @@ class PassthroughShader {
         GLES32.glUniform3f(highlightTintHandle, grade.highR, grade.highG, grade.highB)
         GLES32.glUniform1f(vignetteHandle, grade.vignette)
 
-        GLES32.glUniform1f(assistModeHandle, assistMode.code.toFloat())
+        GLES32.glUniform1i(assistFlagsHandle, assistFlags)
         GLES32.glUniform1f(zebraThresholdHandle, zebraThreshold)
         GLES32.glUniform3f(peakingColorHandle, peakingR, peakingG, peakingB)
 
@@ -240,6 +245,10 @@ class PassthroughShader {
     companion object {
         private const val TAG = "CineGL"
 
+        const val ASSIST_PEAKING = 1
+        const val ASSIST_ZEBRAS = 2
+        const val ASSIST_FALSE_COLOR = 4
+
         fun checkGlError(op: String): Int {
             var lastErr = GLES32.GL_NO_ERROR
             while (true) {
@@ -257,10 +266,20 @@ class PassthroughShader {
             in vec2 aTexCoord;
             uniform vec2 uScale;
             uniform vec2 uFlip;
+            uniform int uDisplayRot;
             out vec2 vRawUv;
             void main() {
                 gl_Position = vec4(aPosition * uScale * uFlip, 0.0, 1.0);
-                vRawUv = aTexCoord;
+                vec2 uv = aTexCoord;
+                if (uDisplayRot == 1) {
+                    vRawUv = vec2(uv.y, 1.0 - uv.x);
+                } else if (uDisplayRot == 2) {
+                    vRawUv = vec2(1.0 - uv.x, 1.0 - uv.y);
+                } else if (uDisplayRot == 3) {
+                    vRawUv = vec2(1.0 - uv.y, uv.x);
+                } else {
+                    vRawUv = uv;
+                }
             }
         """
 
@@ -276,6 +295,7 @@ class PassthroughShader {
             uniform float uLutSize;
 
             uniform mat4 uStMatrix;
+            uniform int uDisplayRot;
             uniform float uEnableGrading;
             uniform float uBrightness;
             uniform float uDistortionK;
@@ -290,7 +310,7 @@ class PassthroughShader {
             uniform vec3 uHighlightTint;
             uniform float uVignette;
 
-            uniform float uAssistMode;
+            uniform int uAssistFlags;
             uniform float uZebraThreshold;
             uniform vec3 uPeakingColor;
 
@@ -299,6 +319,13 @@ class PassthroughShader {
 
             float getLuma(vec3 rgb) {
                 return dot(rgb, vec3(0.299, 0.587, 0.114));
+            }
+
+            vec2 displayOffsetToPortraitUv(vec2 duv) {
+                if (uDisplayRot == 1) return vec2(duv.y, -duv.x);
+                if (uDisplayRot == 2) return vec2(-duv.x, -duv.y);
+                if (uDisplayRot == 3) return vec2(-duv.y, duv.x);
+                return duv;
             }
 
             vec3 sampleCubeLut(vec3 rgb) {
@@ -357,27 +384,7 @@ class PassthroughShader {
                 }
                 c = clamp(c, 0.0, 1.0);
 
-                if (uAssistMode > 0.5 && uAssistMode < 1.5) {
-                    // Step in display UV space before uStMatrix so 90/270-rotated buffers sample exact neighbors
-                    vec2 tcN = (uStMatrix * vec4(uv + vec2(0.0, uTexelSize.y), 0.0, 1.0)).xy;
-                    vec2 tcS = (uStMatrix * vec4(uv - vec2(0.0, uTexelSize.y), 0.0, 1.0)).xy;
-                    vec2 tcE = (uStMatrix * vec4(uv + vec2(uTexelSize.x, 0.0), 0.0, 1.0)).xy;
-                    vec2 tcW = (uStMatrix * vec4(uv - vec2(uTexelSize.x, 0.0), 0.0, 1.0)).xy;
-                    float yN = getLuma(texture(uTexture, tcN).rgb);
-                    float yS = getLuma(texture(uTexture, tcS).rgb);
-                    float yE = getLuma(texture(uTexture, tcE).rgb);
-                    float yW = getLuma(texture(uTexture, tcW).rgb);
-                    float edge = abs(yN - yS) + abs(yE - yW);
-                    if (edge > 0.13) {
-                        c = mix(c, uPeakingColor, clamp((edge - 0.13) * 5.2, 0.0, 0.95));
-                    }
-                } else if (uAssistMode > 1.5 && uAssistMode < 2.5) {
-                    float rawY = getLuma(rawColor);
-                    if (rawY >= uZebraThreshold) {
-                        float stripe = mod(floor((gl_FragCoord.x + gl_FragCoord.y) * 0.22), 2.0);
-                        c = mix(c, vec3(stripe), 0.78);
-                    }
-                } else if (uAssistMode > 2.5) {
+                if ((uAssistFlags & 4) != 0) {
                     float rawY = getLuma(rawColor);
                     if (rawY < 0.06) c = vec3(0.48, 0.0, 0.78);
                     else if (rawY < 0.18) c = vec3(0.06, 0.30, 0.90);
@@ -386,6 +393,29 @@ class PassthroughShader {
                     else if (rawY < 0.66) c = vec3(0.96, 0.48, 0.68);
                     else if (rawY < 0.88) c = vec3(0.96, 0.84, 0.12);
                     else c = vec3(0.96, 0.12, 0.12);
+                }
+                if ((uAssistFlags & 2) != 0) {
+                    float rawY = getLuma(rawColor);
+                    if (rawY >= uZebraThreshold) {
+                        float stripe = mod(floor((gl_FragCoord.x + gl_FragCoord.y) * 0.22), 2.0);
+                        c = mix(c, vec3(stripe), 0.78);
+                    }
+                }
+                if ((uAssistFlags & 1) != 0) {
+                    vec2 offN = displayOffsetToPortraitUv(vec2(0.0, uTexelSize.y));
+                    vec2 offE = displayOffsetToPortraitUv(vec2(uTexelSize.x, 0.0));
+                    vec2 tcN = (uStMatrix * vec4(uv + offN, 0.0, 1.0)).xy;
+                    vec2 tcS = (uStMatrix * vec4(uv - offN, 0.0, 1.0)).xy;
+                    vec2 tcE = (uStMatrix * vec4(uv + offE, 0.0, 1.0)).xy;
+                    vec2 tcW = (uStMatrix * vec4(uv - offE, 0.0, 1.0)).xy;
+                    float yN = getLuma(texture(uTexture, tcN).rgb);
+                    float yS = getLuma(texture(uTexture, tcS).rgb);
+                    float yE = getLuma(texture(uTexture, tcE).rgb);
+                    float yW = getLuma(texture(uTexture, tcW).rgb);
+                    float edge = abs(yN - yS) + abs(yE - yW);
+                    if (edge > 0.13) {
+                        c = mix(c, uPeakingColor, clamp((edge - 0.13) * 5.2, 0.0, 0.95));
+                    }
                 }
 
                 fragColor = vec4(c * uBrightness, 1.0);
