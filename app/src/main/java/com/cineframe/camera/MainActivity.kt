@@ -7,6 +7,7 @@ import android.graphics.SurfaceTexture
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
+import android.util.Log
 import android.view.OrientationEventListener
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -75,6 +76,7 @@ import com.cineframe.camera.processing.ColorGradeEngine
 import com.cineframe.camera.processing.CubeLutData
 import com.cineframe.camera.processing.CubeLutEngine
 import com.cineframe.camera.processing.FrameExportStyle
+import com.cineframe.camera.processing.YuvBurstDenoiser
 import com.cineframe.camera.render.AssistOverlayMode
 import com.cineframe.camera.render.CameraGLSurfaceView
 import com.cineframe.camera.storage.SavedPhoto
@@ -98,6 +100,7 @@ private enum class TuneTab(val label: String) {
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        Log.i("CineJNI", "nativeSelfTest(19, 23)=${YuvBurstDenoiser.nativeSelfTest(19, 23)}")
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
                 CineFrameRoot(activity = this)
