@@ -44,6 +44,7 @@ import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
@@ -79,8 +80,11 @@ import com.cineframe.camera.processing.FrameExportStyle
 import com.cineframe.camera.processing.YuvBurstDenoiser
 import com.cineframe.camera.render.AssistOverlayMode
 import com.cineframe.camera.render.CameraGLSurfaceView
+import com.cineframe.camera.render.RgbHistogram
 import com.cineframe.camera.storage.SavedPhoto
 import kotlinx.coroutines.delay
+import java.io.File
+import java.io.FileOutputStream
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -215,6 +219,8 @@ private fun LiveCameraScreen(
     var tuneTab by remember { mutableStateOf(TuneTab.GRADE) }
     var showGrid by remember { mutableStateOf(true) }
     var assistMode by remember { mutableStateOf(AssistOverlayMode.OFF) }
+    var showHistogram by remember { mutableStateOf(false) }
+    var liveHistogram by remember { mutableStateOf<RgbHistogram?>(null) }
     var proConfig by remember { mutableStateOf(ProCaptureConfig()) }
     var showProfiler by remember { mutableStateOf(false) }
     var hudHidden by remember { mutableStateOf(false) }
@@ -352,6 +358,47 @@ private fun LiveCameraScreen(
         )
     }
 
+    // Sync readback, camera facing, and graded RGB histogram state to GL renderer
+    LaunchedEffect(coachMode, isFront, showHistogram, hudHidden, glViewRef) {
+        val view = glViewRef ?: return@LaunchedEffect
+        view.setAutoFrameEnabled(coachMode != CoachMode.OFF)
+        view.setFrontCamera(isFront)
+        val histVisible = showHistogram && !hudHidden
+        view.setHistogramEnabled(histVisible)
+        if (!histVisible) liveHistogram = null
+        view.setOnHistogramListener(
+            if (histVisible) { hist -> activity.runOnUiThread { liveHistogram = hist } } else null
+        )
+        view.setOnReadbackFrameListener { frame, onDone ->
+            try {
+                val flag = activity.getExternalFilesDir(null)?.let { File(it, "debug_readback") }
+                if (flag != null && flag.exists()) {
+                    flag.delete()
+                    val outDir = activity.getExternalFilesDir("readback_debug")?.apply { mkdirs() }
+                    if (outDir != null) {
+                        val ppm = File(outDir, "readback_upright.ppm")
+                        FileOutputStream(ppm).use { fos ->
+                            fos.write("P6\n${frame.width} ${frame.height}\n255\n".toByteArray(Charsets.US_ASCII))
+                            val rgb = ByteArray(frame.width * frame.height * 3)
+                            var src = 0
+                            var dst = 0
+                            while (src + 3 < frame.rgbaBytes.size) {
+                                rgb[dst++] = frame.rgbaBytes[src]
+                                rgb[dst++] = frame.rgbaBytes[src + 1]
+                                rgb[dst++] = frame.rgbaBytes[src + 2]
+                                src += 4
+                            }
+                            fos.write(rgb)
+                        }
+                        Log.i("CineGL", "saved upright readback ${frame.width}x${frame.height} -> ${ppm.absolutePath}")
+                    }
+                }
+            } finally {
+                onDone()
+            }
+        }
+    }
+
     LaunchedEffect(camState.zoomRatio) { pinchZoomRef = camState.zoomRatio }
 
     LaunchedEffect(toastMessage) {
@@ -384,6 +431,7 @@ private fun LiveCameraScreen(
                 if (snapped != lastSnapped) {
                     lastSnapped = snapped
                     controller.setDeviceOrientation(snapped)
+                    glViewRef?.setDeviceRotation(snapped)
                 }
             }
         }
@@ -719,6 +767,17 @@ private fun LiveCameraScreen(
                     }
                 }
 
+                // Live Graded Preview RGB Histogram (only while visible)
+                if (showHistogram && liveHistogram != null) {
+                    RgbHistogramOverlay(
+                        histogram = liveHistogram!!,
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .statusBarsPadding()
+                            .padding(top = 60.dp, end = 16.dp)
+                    )
+                }
+
                 // Bottom Controls Stack
                 Column(
                     modifier = Modifier
@@ -893,6 +952,11 @@ private fun LiveCameraScreen(
                                                 val vals = AssistOverlayMode.entries
                                                 assistMode = vals[(vals.indexOf(assistMode) + 1) % vals.size]
                                             }
+                                        )
+                                        MiniControlChip(
+                                            text = if (showHistogram) "HIST ON" else "HIST",
+                                            active = showHistogram,
+                                            onClick = { showHistogram = !showHistogram }
                                         )
                                     }
 
@@ -1377,6 +1441,41 @@ private fun SlidingLensBar(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun RgbHistogramOverlay(histogram: RgbHistogram, modifier: Modifier = Modifier) {
+    Surface(
+        color = Color(0xB80E0E12),
+        shape = RoundedCornerShape(10.dp),
+        modifier = modifier
+            .width(136.dp)
+            .height(54.dp)
+            .border(1.dp, Color(0x33FFFFFF), RoundedCornerShape(10.dp))
+    ) {
+        Canvas(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 6.dp, vertical = 5.dp)
+        ) {
+            val w = size.width
+            val h = size.height
+            fun drawChannel(bins: FloatArray, strokeColor: Color) {
+                if (bins.isEmpty()) return
+                val path = Path()
+                val stepX = w / (bins.size - 1).coerceAtLeast(1)
+                for (i in bins.indices) {
+                    val x = i * stepX
+                    val y = h - (bins[i].coerceIn(0f, 1f) * h)
+                    if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+                }
+                drawPath(path = path, color = strokeColor, style = Stroke(width = 2.0f))
+            }
+            drawChannel(histogram.bBins, Color(0xCC4DA6FF))
+            drawChannel(histogram.gBins, Color(0xCC4ADE80))
+            drawChannel(histogram.rBins, Color(0xCCFF5A5A))
         }
     }
 }

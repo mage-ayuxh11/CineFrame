@@ -1,5 +1,6 @@
 #include "burst_merge_core.hpp"
 
+#include <algorithm>
 #include <cassert>
 #include <chrono>
 #include <cmath>
@@ -188,6 +189,53 @@ bool runSyntheticSelfTests() {
     }
     std::cout << "Self-tests PASS: neutral tint=0, refIndex=0, motion rejected="
               << (stats.rejectedTileFraction * 100.0) << "%\n";
+
+    // 3. Dark black surface hot RGB dot suppression + Y<28 chroma desaturation
+    std::vector<uint8_t> dkY(ySz, 10), dkU(uvSz, 128), dkV(uvSz, 128);
+    // Inject isolated hot Y spike + saturated RGB chroma spikes on black background
+    dkY[64 * w + 64] = 180;
+    dkU[32 * cw + 32] = 240;
+    dkV[32 * cw + 32] = 20;
+    dkU[16 * cw + 16] = 200;
+    dkV[16 * cw + 16] = 210;
+    std::vector<cineframe::YuvFrameView> dkFrames = {{dkY.data(), dkU.data(), dkV.data(), w, h}};
+    std::vector<uint8_t> dkRgb(w * h * 3);
+    cineframe::BurstMergeParams dp;
+    dp.iso = 1600;
+    dp.shadowLiftStrength = 0.0f;
+    dp.detailBoost = 0.45f;
+    assert(cineframe::mergeBurstToRgb(dkFrames, dp, dkRgb.data(), 3, nullptr));
+    for (int y = 4; y < h - 4; ++y) {
+        for (int x = 4; x < w - 4; ++x) {
+            const size_t i = (static_cast<size_t>(y) * w + x) * 3;
+            const int maxC = std::max({dkRgb[i], dkRgb[i + 1], dkRgb[i + 2]});
+            const int minC = std::min({dkRgb[i], dkRgb[i + 1], dkRgb[i + 2]});
+            if (maxC > 22 || (maxC - minC) > 3) {
+                std::cerr << "FAIL: RGB dot survived on black at (" << x << "," << y
+                          << ") rgb=(" << int(dkRgb[i]) << "," << int(dkRgb[i + 1]) << "," << int(dkRgb[i + 2]) << ")\n";
+                return false;
+            }
+        }
+    }
+
+    // 4. Dark-room edge sharpness at Y=24..50 (vertical edge at x=64 must remain sharp, not blurred)
+    std::vector<uint8_t> edY(ySz, 24), edU(uvSz, 128), edV(uvSz, 128);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 64; x < w; ++x) {
+            edY[y * w + x] = 48;
+        }
+    }
+    std::vector<cineframe::YuvFrameView> edFrames = {{edY.data(), edU.data(), edV.data(), w, h}};
+    std::vector<uint8_t> edRgb(w * h * 3);
+    assert(cineframe::mergeBurstToRgb(edFrames, dp, edRgb.data(), 3, nullptr));
+    const int leftEdge = edRgb[(64 * w + 63) * 3];
+    const int rightEdge = edRgb[(64 * w + 64) * 3];
+    if (rightEdge - leftEdge < 20) {
+        std::cerr << "FAIL: dark edge blurred at Y=24..48 delta=" << (rightEdge - leftEdge) << "\n";
+        return false;
+    }
+    std::cout << "Dark-room self-tests PASS: black dots killed, dark edge delta="
+              << (rightEdge - leftEdge) << "\n";
     return true;
 }
 
