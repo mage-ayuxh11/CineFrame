@@ -124,6 +124,7 @@ bool runSyntheticSelfTests() {
     cineframe::BurstMergeParams gp;
     gp.iso = 100;
     gp.shadowLiftStrength = 0.25f;
+    gp.detailBoost = 0.45f;
     assert(cineframe::mergeBurstToRgb(greyFrames, gp, greyRgb.data(), 3, nullptr));
     for (size_t i = 0; i < greyRgb.size(); i += 3) {
         if (greyRgb[i] != greyRgb[i + 1] || greyRgb[i + 1] != greyRgb[i + 2]) {
@@ -171,6 +172,7 @@ bool runSyntheticSelfTests() {
     cineframe::BurstMergeParams sp;
     sp.iso = 400;
     sp.shadowLiftStrength = 0.0f;
+    sp.detailBoost = 0.0f;
     cineframe::BurstMergeStats stats;
     assert(cineframe::mergeBurstToRgb(synFrames, sp, synOut.data(), 3, &stats));
     assert(stats.refIndex == 0);
@@ -245,6 +247,7 @@ int main(int argc, char** argv) {
     std::vector<uint8_t> singleRefRgb(static_cast<size_t>(meta.width) * meta.height * 3);
     cineframe::BurstMergeParams refParams = params;
     refParams.shadowLiftStrength = 0.0f;
+    refParams.detailBoost = 0.0f;
     refParams.evOffset = 0.0f;
     cineframe::mergeBurstToRgb({views[stats.refIndex]}, refParams, singleRefRgb.data(), 3, nullptr);
 

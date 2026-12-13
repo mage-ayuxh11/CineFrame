@@ -149,11 +149,9 @@ uint32_t blockSad(const uint8_t* ref, const uint8_t* alt, int32_t w, int32_t h,
     return sad;
 }
 
-// Search coarse level (level 3) then refine down through level 2 -> level 1.
 FlowField alignPyramidCoarseToFine(const std::vector<PyramidLevel>& refPyr,
                                    const std::vector<PyramidLevel>& altPyr,
                                    int32_t maxThreads) {
-    // Level 3: 8x downsampled. Block = 16x16, step = 8
     FlowField prev;
     for (int lvl = 3; lvl >= 1; --lvl) {
         const PyramidLevel& rLvl = refPyr[lvl];
@@ -189,19 +187,15 @@ FlowField alignPyramidCoarseToFine(const std::vector<PyramidLevel>& refPyr,
                         baseDy = prev.dy[pidx] * 2;
                     }
 
+                    const int32_t bw = std::min(bSize, rLvl.width - x0);
+                    const int32_t bh = std::min(bSize, rLvl.height - y0);
                     int32_t bestDx = baseDx;
                     int32_t bestDy = baseDy;
                     uint32_t bestSad = blockSad(rLvl.ptr, aLvl.ptr, rLvl.width, rLvl.height,
-                                                x0, y0, std::min(bSize, rLvl.width - x0),
-                                                std::min(bSize, rLvl.height - y0),
-                                                baseDx, baseDy, sadStride,
+                                                x0, y0, bw, bh, baseDx, baseDy, sadStride,
                                                 std::numeric_limits<uint32_t>::max());
 
-                    const int32_t bw = std::min(bSize, rLvl.width - x0);
-                    const int32_t bh = std::min(bSize, rLvl.height - y0);
-
                     if (lvl == 3) {
-                        // Coarse 2px step then 1px neighborhood
                         for (int32_t oy = -radius; oy <= radius; oy += 2) {
                             for (int32_t ox = -radius; ox <= radius; ox += 2) {
                                 if (ox == 0 && oy == 0) continue;
@@ -230,7 +224,6 @@ FlowField alignPyramidCoarseToFine(const std::vector<PyramidLevel>& refPyr,
                             }
                         }
                     } else {
-                        // 2-step diamond + 3x3 fine check within +-2
                         static constexpr int32_t kOffsets[12][2] = {
                             {0, -2}, {0, 2}, {-2, 0}, {2, 0},
                             {-1, -1}, {0, -1}, {1, -1},
@@ -279,6 +272,66 @@ inline uint8_t sampleChromaAtFullRes(const uint8_t* plane, int32_t cw, int32_t c
     return static_cast<uint8_t>((p00 + p10 + p01 + p11 + 2) >> 2);
 }
 
+// Smooth 8x-downsampled Base illumination map for local tone mapping in 16-bit
+std::vector<uint16_t> buildSmoothMacroBase16(const std::vector<uint16_t>& y16,
+                                             int32_t w, int32_t h,
+                                             int32_t& gw, int32_t& gh) {
+    gw = std::max(2, (w + 7) / 8);
+    gh = std::max(2, (h + 7) / 8);
+    std::vector<uint16_t> grid(static_cast<size_t>(gw) * gh, 0);
+    std::vector<uint16_t> tmp(static_cast<size_t>(gw) * gh, 0);
+
+    for (int32_t gy = 0; gy < gh; ++gy) {
+        const int32_t y0 = gy * 8;
+        const int32_t y1 = std::min(h, y0 + 8);
+        for (int32_t gx = 0; gx < gw; ++gx) {
+            const int32_t x0 = gx * 8;
+            const int32_t x1 = std::min(w, x0 + 8);
+            uint64_t sum = 0;
+            uint32_t cnt = 0;
+            for (int32_t y = y0; y < y1; y += 2) {
+                const uint16_t* row = y16.data() + static_cast<size_t>(y) * w;
+                for (int32_t x = x0; x < x1; x += 2) {
+                    sum += row[x];
+                    ++cnt;
+                }
+            }
+            grid[static_cast<size_t>(gy) * gw + gx] =
+                static_cast<uint16_t>(cnt > 0 ? (sum / cnt) : 0);
+        }
+    }
+
+    // Two separable [1, 4, 6, 4, 1]/16 passes -> ~32-64px full-res smooth local illumination
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int32_t gy = 0; gy < gh; ++gy) {
+            const uint16_t* src = grid.data() + static_cast<size_t>(gy) * gw;
+            uint16_t* dst = tmp.data() + static_cast<size_t>(gy) * gw;
+            for (int32_t gx = 0; gx < gw; ++gx) {
+                const int32_t xm2 = std::max(0, gx - 2);
+                const int32_t xm1 = std::max(0, gx - 1);
+                const int32_t xp1 = std::min(gw - 1, gx + 1);
+                const int32_t xp2 = std::min(gw - 1, gx + 2);
+                const uint32_t s = src[xm2] + 4u * src[xm1] + 6u * src[gx] + 4u * src[xp1] + src[xp2] + 8u;
+                dst[gx] = static_cast<uint16_t>(s >> 4);
+            }
+        }
+        for (int32_t gy = 0; gy < gh; ++gy) {
+            const int32_t ym2 = std::max(0, gy - 2) * gw;
+            const int32_t ym1 = std::max(0, gy - 1) * gw;
+            const int32_t y0 = gy * gw;
+            const int32_t yp1 = std::min(gh - 1, gy + 1) * gw;
+            const int32_t yp2 = std::min(gh - 1, gy + 2) * gw;
+            uint16_t* dst = grid.data() + y0;
+            for (int32_t gx = 0; gx < gw; ++gx) {
+                const uint32_t s = tmp[ym2 + gx] + 4u * tmp[ym1 + gx] + 6u * tmp[y0 + gx] +
+                                   4u * tmp[yp1 + gx] + tmp[yp2 + gx] + 8u;
+                dst[gx] = static_cast<uint16_t>(s >> 4);
+            }
+        }
+    }
+    return grid;
+}
+
 }  // namespace
 
 int32_t selectReferenceFrame(const std::vector<YuvFrameView>& frames,
@@ -325,16 +378,13 @@ bool mergeBurstToRgb(const std::vector<YuvFrameView>& frames,
     const size_t yCount = static_cast<size_t>(w) * h;
     const size_t uvCount = static_cast<size_t>(cw) * ch;
 
-    // Accumulate deltas relative to reference:
-    // merged = ref + delta / (1.0 + extraWeight)
-    // Where motion is rejected (extraWeight == 0), output matches reference identically.
+    // Pass A: Separate Y (strict structure) vs UV (strong chroma merge)
     std::vector<float> deltaY(yCount, 0.0f);
     std::vector<float> weightY(yCount, 0.0f);
     std::vector<float> deltaU(uvCount, 0.0f);
     std::vector<float> deltaV(uvCount, 0.0f);
     std::vector<float> weightUV(uvCount, 0.0f);
 
-    // Precompute 1D & 2D raised-cosine tile window for 32x32 tiles at 50% overlap (step 16)
     float hann1d[kTileSize];
     for (int32_t i = 0; i < kTileSize; ++i) {
         const float s = static_cast<float>(std::sin(kPi * (i + 0.5) / static_cast<double>(kTileSize)));
@@ -348,12 +398,18 @@ bool mergeBurstToRgb(const std::vector<YuvFrameView>& frames,
     }
 
     const float isoScale = std::sqrt(static_cast<float>(std::max(50, params.iso)) / 100.0f);
-    const float expectedNoise = 2.2f + 1.8f * isoScale;
-    const float invExpectedNoise = 1.0f / expectedNoise;
-    const float motionRejectRatio = 2.6f;
-    const float quadRejectRatio = 3.4f;
-    const float pixelRejectThresh = expectedNoise * 3.2f;
-    const float invPixThresh = 1.0f / pixelRejectThresh;
+    // Relaxed raw Y noise expectation so all 6 frames average together in flat dark areas
+    const float expectedNoiseY = 4.0f + 3.2f * isoScale;
+    const float invExpectedNoiseY = 1.0f / expectedNoiseY;
+    const float motionRejectRatioY = 2.4f;
+    const float quadRejectRatioY = 3.0f;
+    const float invPixThreshY = 1.0f / (expectedNoiseY * 2.5f);
+
+    // Stronger chroma thresholds (suppress color noise aggressively without softening Y edges)
+    const float expectedNoiseUV = 2.8f + 2.2f * isoScale;
+    const float invExpectedNoiseUV = 1.0f / expectedNoiseUV;
+    const float motionRejectRatioUV = 3.2f;
+    const float invPixThreshUV = 1.0f / (expectedNoiseUV * 3.2f);
 
     int64_t totalTilesEvaluated = 0;
     int64_t totalTilesRejected = 0;
@@ -362,11 +418,9 @@ bool mergeBurstToRgb(const std::vector<YuvFrameView>& frames,
     if (frames.size() > 1) {
         const std::vector<PyramidLevel> refPyr = buildYPyramid(ref.y, w, h);
 
-        // Tile grid covers full image with 32x32 tiles stepping by 16
         const int32_t tileCols = std::max(1, (w - kTileSize + kTileStep - 1) / kTileStep + 1);
         const int32_t tileRows = std::max(1, (h - kTileSize + kTileStep - 1) / kTileStep + 1);
 
-        // Precompute tile origins (clamped inside frame)
         std::vector<int32_t> tileXs(tileCols);
         for (int32_t tc = 0; tc < tileCols; ++tc) {
             tileXs[tc] = std::min(std::max(0, w - kTileSize), tc * kTileStep);
@@ -379,7 +433,8 @@ bool mergeBurstToRgb(const std::vector<YuvFrameView>& frames,
         const int32_t numTiles = tileCols * tileRows;
         std::vector<int16_t> fineDx(numTiles, 0);
         std::vector<int16_t> fineDy(numTiles, 0);
-        std::vector<float> tileWeights(numTiles, 0.0f);
+        std::vector<float> tileWeightsY(numTiles, 0.0f);
+        std::vector<float> tileWeightsUV(numTiles, 0.0f);
 
         for (size_t fIdx = 0; fIdx < frames.size(); ++fIdx) {
             if (static_cast<int32_t>(fIdx) == refIdx) continue;
@@ -387,7 +442,6 @@ bool mergeBurstToRgb(const std::vector<YuvFrameView>& frames,
             const std::vector<PyramidLevel> altPyr = buildYPyramid(alt.y, w, h);
             const FlowField coarseL1 = alignPyramidCoarseToFine(refPyr, altPyr, params.maxThreads);
 
-            // Stage A: Parallel fine 32x32 alignment (+-1 px) & ISO-scaled tile weighting
             parallelForRows(0, tileRows, params.maxThreads, [&](int32_t rStart, int32_t rEnd) {
                 for (int32_t tr = rStart; tr < rEnd; ++tr) {
                     const int32_t y0 = tileYs[tr];
@@ -426,14 +480,13 @@ bool mergeBurstToRgb(const std::vector<YuvFrameView>& frames,
                         fineDx[tIdx] = static_cast<int16_t>(bestDx);
                         fineDy[tIdx] = static_cast<int16_t>(bestDy);
 
-                        // Out-of-bounds shifted tile -> reject to reference
                         if (x0 + bestDx < 0 || y0 + bestDy < 0 ||
                             x0 + bestDx + tw > w || y0 + bestDy + th > h) {
-                            tileWeights[tIdx] = 0.0f;
+                            tileWeightsY[tIdx] = 0.0f;
+                            tileWeightsUV[tIdx] = 0.0f;
                             continue;
                         }
 
-                        // Compute full Y MAD + 4-quadrant max MAD (catches partial moving objects)
                         uint32_t qSum[4] = {0, 0, 0, 0};
                         uint32_t qCnt[4] = {0, 0, 0, 0};
                         for (int32_t py = 0; py < th; ++py) {
@@ -448,10 +501,8 @@ bool mergeBurstToRgb(const std::vector<YuvFrameView>& frames,
                                 ++qCnt[q];
                             }
                         }
-                        const uint32_t totalSumY = qSum[0] + qSum[1] + qSum[2] + qSum[3];
-                        const uint32_t totalCntY = qCnt[0] + qCnt[1] + qCnt[2] + qCnt[3];
-                        const float madY = static_cast<float>(totalSumY) / static_cast<float>(std::max(1u, totalCntY));
-
+                        const float madY = static_cast<float>(qSum[0] + qSum[1] + qSum[2] + qSum[3]) /
+                                           static_cast<float>(std::max(1u, qCnt[0] + qCnt[1] + qCnt[2] + qCnt[3]));
                         float maxQuadMad = 0.0f;
                         for (int q = 0; q < 4; ++q) {
                             if (qCnt[q] > 0) {
@@ -460,7 +511,6 @@ bool mergeBurstToRgb(const std::vector<YuvFrameView>& frames,
                             }
                         }
 
-                        // Include U/V MAD so color motion at matching luma is also rejected
                         uint32_t sumUV = 0;
                         uint32_t cntUV = 0;
                         for (int32_t py = 0; py < th; py += 2) {
@@ -476,39 +526,50 @@ bool mergeBurstToRgb(const std::vector<YuvFrameView>& frames,
                             }
                         }
                         const float madUV = static_cast<float>(sumUV) / static_cast<float>(std::max(1u, cntUV));
-                        const float combinedMad = madY + 0.5f * madUV;
 
-                        const float ratio = combinedMad * invExpectedNoise;
-                        const float qRatio = maxQuadMad * invExpectedNoise;
-                        if (ratio >= motionRejectRatio || qRatio >= quadRejectRatio) {
-                            tileWeights[tIdx] = 0.0f;
+                        // Strict Y tile weight
+                        const float ratioY = (madY + 0.25f * madUV) * invExpectedNoiseY;
+                        const float qRatioY = maxQuadMad * invExpectedNoiseY;
+                        if (ratioY >= motionRejectRatioY || qRatioY >= quadRejectRatioY) {
+                            tileWeightsY[tIdx] = 0.0f;
                         } else {
-                            // Smooth Wiener-like weight scaled by ISO noise expectation + smooth cutoff taper
-                            const float wiener = 1.0f / (1.0f + ratio * ratio * 0.45f);
+                            const float wiener = 1.0f / (1.0f + ratioY * ratioY * 0.55f);
                             float taper = 1.0f;
-                            if (ratio > 1.6f) {
-                                taper = (motionRejectRatio - ratio) / (motionRejectRatio - 1.6f);
-                                taper = clampF(taper, 0.0f, 1.0f);
+                            if (ratioY > 1.35f) {
+                                taper = clampF((motionRejectRatioY - ratioY) / (motionRejectRatioY - 1.35f), 0.0f, 1.0f);
                                 taper = taper * taper * (3.0f - 2.0f * taper);
                             }
-                            tileWeights[tIdx] = wiener * taper;
+                            tileWeightsY[tIdx] = wiener * taper;
+                        }
+
+                        // Separate stronger UV tile weight (rejects true object motion via both Y & UV)
+                        const float ratioUV = madUV * invExpectedNoiseUV;
+                        const float motionGateY = madY * invExpectedNoiseY;
+                        if (ratioUV >= motionRejectRatioUV || motionGateY >= 2.6f || qRatioY >= 3.2f) {
+                            tileWeightsUV[tIdx] = 0.0f;
+                        } else {
+                            const float wienerUv = 1.0f / (1.0f + ratioUV * ratioUV * 0.20f);
+                            float taperUv = 1.0f;
+                            if (ratioUV > 2.0f) {
+                                taperUv = clampF((motionRejectRatioUV - ratioUV) / (motionRejectRatioUV - 2.0f), 0.0f, 1.0f);
+                                taperUv = taperUv * taperUv * (3.0f - 2.0f * taperUv);
+                            }
+                            tileWeightsUV[tIdx] = wienerUv * taperUv;
                         }
                     }
                 }
             });
 
-            // Stats accounting
             for (int32_t i = 0; i < numTiles; ++i) {
                 ++totalTilesEvaluated;
-                if (tileWeights[i] <= 0.001f) {
+                if (tileWeightsY[i] <= 0.001f) {
                     ++totalTilesRejected;
                 } else {
-                    sumTileWeights += static_cast<double>(tileWeights[i]);
+                    sumTileWeights += static_cast<double>(tileWeightsY[i]);
                 }
             }
 
-            // Stage B: Accumulate Y, U, V per pixel using overlapping raised-cosine windows
-            // Disjoint row-stripe pass (3-stripe mod 3 guarantees disjoint rows even on clamped bottom tile)
+            // 3-stripe mod-3 pass guarantees disjoint tile rows across parallel workers
             for (int32_t parity = 0; parity < 3; ++parity) {
                 const int32_t numBands = (tileRows - parity + 2) / 3;
                 parallelForRows(0, numBands, params.maxThreads, [&](int32_t bStart, int32_t bEnd) {
@@ -519,62 +580,64 @@ bool mergeBurstToRgb(const std::vector<YuvFrameView>& frames,
 
                         for (int32_t tc = 0; tc < tileCols; ++tc) {
                             const int32_t tIdx = tr * tileCols + tc;
-                            const float twVal = tileWeights[tIdx];
-                            if (twVal <= 0.001f) continue;
+                            const float twY = tileWeightsY[tIdx];
+                            const float twUV = tileWeightsUV[tIdx];
+                            if (twY <= 0.001f && twUV <= 0.001f) continue;
 
                             const int32_t x0 = tileXs[tc];
                             const int32_t tw = std::min(kTileSize, w - x0);
                             const int32_t dx = fineDx[tIdx];
                             const int32_t dy = fineDy[tIdx];
 
-                            // Accumulate Y
-                            for (int32_t py = 0; py < th; ++py) {
-                                const size_t refRow = static_cast<size_t>(y0 + py) * w + x0;
-                                const size_t altRow = static_cast<size_t>(y0 + py + dy) * w + (x0 + dx);
-                                const uint8_t* rp = ref.y + refRow;
-                                const uint8_t* ap = alt.y + altRow;
-                                float* dOut = deltaY.data() + refRow;
-                                float* wOut = weightY.data() + refRow;
-                                const float* hRow = hann2d[py];
+                            if (twY > 0.001f) {
+                                for (int32_t py = 0; py < th; ++py) {
+                                    const size_t refRow = static_cast<size_t>(y0 + py) * w + x0;
+                                    const size_t altRow = static_cast<size_t>(y0 + py + dy) * w + (x0 + dx);
+                                    const uint8_t* rp = ref.y + refRow;
+                                    const uint8_t* ap = alt.y + altRow;
+                                    float* dOut = deltaY.data() + refRow;
+                                    float* wOut = weightY.data() + refRow;
+                                    const float* hRow = hann2d[py];
 
-                                for (int32_t px = 0; px < tw; ++px) {
-                                    const float diff = static_cast<float>(ap[px]) - static_cast<float>(rp[px]);
-                                    const float adNorm = std::abs(diff) * invPixThresh;
-                                    const float ad2 = adNorm * adNorm;
-                                    // Smooth per-pixel motion guard suppresses sub-tile moving edges
-                                    const float pixGuard = 1.0f / (1.0f + ad2 * ad2);
-                                    const float wFinal = twVal * hRow[px] * pixGuard;
-                                    dOut[px] += diff * wFinal;
-                                    wOut[px] += wFinal;
+                                    for (int32_t px = 0; px < tw; ++px) {
+                                        const float diff = static_cast<float>(ap[px]) - static_cast<float>(rp[px]);
+                                        const float adNorm = std::abs(diff) * invPixThreshY;
+                                        const float ad2 = adNorm * adNorm;
+                                        const float pixGuard = 1.0f / (1.0f + ad2 * ad2);
+                                        const float wFinal = twY * hRow[px] * pixGuard;
+                                        dOut[px] += diff * wFinal;
+                                        wOut[px] += wFinal;
+                                    }
                                 }
                             }
 
-                            // Accumulate U and V at half resolution using even coordinates in tile
-                            const int32_t uStartX = (x0 + 1) / 2;
-                            const int32_t uEndX = std::min(cw, (x0 + tw) / 2);
-                            const int32_t uStartY = (y0 + 1) / 2;
-                            const int32_t uEndY = std::min(ch, (y0 + th) / 2);
-                            for (int32_t uy = uStartY; uy < uEndY; ++uy) {
-                                const int32_t fullY = uy * 2;
-                                const int32_t py = clampI32(fullY - y0, 0, kTileSize - 1);
-                                const size_t cRow = static_cast<size_t>(uy) * cw;
-                                for (int32_t ux = uStartX; ux < uEndX; ++ux) {
-                                    const int32_t fullX = ux * 2;
-                                    const int32_t px = clampI32(fullX - x0, 0, kTileSize - 1);
-                                    const size_t cIdx = cRow + ux;
+                            if (twUV > 0.001f) {
+                                const int32_t uStartX = (x0 + 1) / 2;
+                                const int32_t uEndX = std::min(cw, (x0 + tw) / 2);
+                                const int32_t uStartY = (y0 + 1) / 2;
+                                const int32_t uEndY = std::min(ch, (y0 + th) / 2);
+                                for (int32_t uy = uStartY; uy < uEndY; ++uy) {
+                                    const int32_t fullY = uy * 2;
+                                    const int32_t py = clampI32(fullY - y0, 0, kTileSize - 1);
+                                    const size_t cRow = static_cast<size_t>(uy) * cw;
+                                    for (int32_t ux = uStartX; ux < uEndX; ++ux) {
+                                        const int32_t fullX = ux * 2;
+                                        const int32_t px = clampI32(fullX - x0, 0, kTileSize - 1);
+                                        const size_t cIdx = cRow + ux;
 
-                                    const uint8_t au = sampleChromaAtFullRes(alt.u, cw, ch, fullX + dx, fullY + dy);
-                                    const uint8_t av = sampleChromaAtFullRes(alt.v, cw, ch, fullX + dx, fullY + dy);
-                                    const float du = static_cast<float>(au) - static_cast<float>(ref.u[cIdx]);
-                                    const float dv = static_cast<float>(av) - static_cast<float>(ref.v[cIdx]);
-                                    const float dChroma = std::max(std::abs(du), std::abs(dv)) * invPixThresh;
-                                    const float c2 = dChroma * dChroma;
-                                    const float pixGuard = 1.0f / (1.0f + c2 * c2);
-                                    const float wFinal = twVal * hann2d[py][px] * pixGuard;
+                                        const uint8_t au = sampleChromaAtFullRes(alt.u, cw, ch, fullX + dx, fullY + dy);
+                                        const uint8_t av = sampleChromaAtFullRes(alt.v, cw, ch, fullX + dx, fullY + dy);
+                                        const float du = static_cast<float>(au) - static_cast<float>(ref.u[cIdx]);
+                                        const float dv = static_cast<float>(av) - static_cast<float>(ref.v[cIdx]);
+                                        const float dChroma = std::max(std::abs(du), std::abs(dv)) * invPixThreshUV;
+                                        const float c2 = dChroma * dChroma;
+                                        const float pixGuard = 1.0f / (1.0f + c2 * c2);
+                                        const float wFinal = twUV * hann2d[py][px] * pixGuard;
 
-                                    deltaU[cIdx] += du * wFinal;
-                                    deltaV[cIdx] += dv * wFinal;
-                                    weightUV[cIdx] += wFinal;
+                                        deltaU[cIdx] += du * wFinal;
+                                        deltaV[cIdx] += dv * wFinal;
+                                        weightUV[cIdx] += wFinal;
+                                    }
                                 }
                             }
                         }
@@ -584,26 +647,22 @@ bool mergeBurstToRgb(const std::vector<YuvFrameView>& frames,
         }
     }
 
-    // Stage C: Build 16-bit highlight-protecting shadow-lift LUT [0..65535]
-    // Curve: t_out = t + gain * sqrt(t) * (1 - t)^2.2 (anchors black at 0 and protects highlights near 1)
-    float liftGain = clampF(params.shadowLiftStrength, 0.0f, 1.0f) * 0.55f;
-    if (params.evOffset < -0.25f) {
-        // Gentle additional shadow recovery when burst intentionally shot under-exposed (-1 EV)
-        liftGain = std::min(0.45f, liftGain + std::min(0.15f, -params.evOffset * 0.12f));
-    }
+    // Materialize 16-bit merged Y [0..65535] and merged + edge-guided cleaned U/V [0..65535]
+    constexpr float kScale8To16 = 65535.0f / 255.0f;
+    std::vector<uint16_t> y16Buf(yCount);
+    std::vector<uint16_t> rawU16(uvCount);
+    std::vector<uint16_t> rawV16(uvCount);
 
-    std::vector<uint16_t> shadowLut16(65536);
-    for (int32_t i = 0; i < 65536; ++i) {
-        const float t = static_cast<float>(i) / 65535.0f;
-        const float lifted = t + liftGain * std::sqrt(t) * std::pow(1.0f - t, 2.2f);
-        const int32_t v16 = static_cast<int32_t>(clampF(lifted, 0.0f, 1.0f) * 65535.0f + 0.5f);
-        shadowLut16[i] = static_cast<uint16_t>(v16);
-    }
-
-    // Materialize 16-bit merged U and V planes [0..65535] (bilinear upsampling reads directly from these)
-    std::vector<uint16_t> mergedU16(uvCount);
-    std::vector<uint16_t> mergedV16(uvCount);
-    const float kScale8To16 = 65535.0f / 255.0f;
+    parallelForRows(0, h, params.maxThreads, [&](int32_t rStart, int32_t rEnd) {
+        for (int32_t y = rStart; y < rEnd; ++y) {
+            const size_t row = static_cast<size_t>(y) * w;
+            for (int32_t x = 0; x < w; ++x) {
+                const size_t idx = row + x;
+                const float yMerged = static_cast<float>(ref.y[idx]) + deltaY[idx] / (1.0f + weightY[idx]);
+                y16Buf[idx] = static_cast<uint16_t>(clampF(yMerged * kScale8To16 + 0.5f, 0.0f, 65535.0f));
+            }
+        }
+    });
 
     parallelForRows(0, ch, params.maxThreads, [&](int32_t rStart, int32_t rEnd) {
         for (int32_t uy = rStart; uy < rEnd; ++uy) {
@@ -613,45 +672,290 @@ bool mergeBurstToRgb(const std::vector<YuvFrameView>& frames,
                 const float invW = 1.0f / (1.0f + weightUV[idx]);
                 const float uMerged = static_cast<float>(ref.u[idx]) + deltaU[idx] * invW;
                 const float vMerged = static_cast<float>(ref.v[idx]) + deltaV[idx] * invW;
-                mergedU16[idx] = static_cast<uint16_t>(clampF(uMerged * kScale8To16 + 0.5f, 0.0f, 65535.0f));
-                mergedV16[idx] = static_cast<uint16_t>(clampF(vMerged * kScale8To16 + 0.5f, 0.0f, 65535.0f));
+                rawU16[idx] = static_cast<uint16_t>(clampF(uMerged * kScale8To16 + 0.5f, 0.0f, 65535.0f));
+                rawV16[idx] = static_cast<uint16_t>(clampF(vMerged * kScale8To16 + 0.5f, 0.0f, 65535.0f));
             }
         }
     });
 
-    // Stage D: 16-bit shadow lift + bilinear chroma upsampling + full-range BT.601 YUV->RGB
-    constexpr float kChromaMid16 = 128.0f * (65535.0f / 255.0f);  // 32896.0
+    // Edge-guided spatial chroma cleanup in 16-bit (kills residual color speckle without softening Y edges)
+    std::vector<uint16_t> mergedU16(uvCount);
+    std::vector<uint16_t> mergedV16(uvCount);
+    const int32_t chromaYGate = static_cast<int32_t>((10.0f + 5.0f * isoScale) * kScale8To16);
+
+    parallelForRows(0, ch, params.maxThreads, [&](int32_t rStart, int32_t rEnd) {
+        for (int32_t uy = rStart; uy < rEnd; ++uy) {
+            const size_t row = static_cast<size_t>(uy) * cw;
+            const size_t ym1 = static_cast<size_t>(std::max(0, uy - 1)) * cw;
+            const size_t yp1 = static_cast<size_t>(std::min(ch - 1, uy + 1)) * cw;
+            const int32_t fy = std::min(h - 1, uy * 2);
+            const int32_t fym = std::max(0, fy - 2);
+            const int32_t fyp = std::min(h - 1, fy + 2);
+
+            for (int32_t ux = 0; ux < cw; ++ux) {
+                const int32_t xm1 = std::max(0, ux - 1);
+                const int32_t xp1 = std::min(cw - 1, ux + 1);
+                const int32_t fx = std::min(w - 1, ux * 2);
+                const int32_t fxm = std::max(0, fx - 2);
+                const int32_t fxp = std::min(w - 1, fx + 2);
+
+                const int32_t yc = y16Buf[static_cast<size_t>(fy) * w + fx];
+                const int32_t yN = y16Buf[static_cast<size_t>(fym) * w + fx];
+                const int32_t yS = y16Buf[static_cast<size_t>(fyp) * w + fx];
+                const int32_t yW = y16Buf[static_cast<size_t>(fy) * w + fxm];
+                const int32_t yE = y16Buf[static_cast<size_t>(fy) * w + fxp];
+
+                const size_t cIdx = row + ux;
+                int64_t sumU = static_cast<int64_t>(rawU16[cIdx]) * chromaYGate;
+                int64_t sumV = static_cast<int64_t>(rawV16[cIdx]) * chromaYGate;
+                int64_t sumW = chromaYGate;
+
+                auto accumTap = [&](size_t nIdx, int32_t yTap) {
+                    const int32_t dy = std::abs(yTap - yc);
+                    if (dy < chromaYGate) {
+                        const int64_t wt = chromaYGate - dy;
+                        sumU += static_cast<int64_t>(rawU16[nIdx]) * wt;
+                        sumV += static_cast<int64_t>(rawV16[nIdx]) * wt;
+                        sumW += wt;
+                    }
+                };
+                accumTap(ym1 + ux, yN);
+                accumTap(yp1 + ux, yS);
+                accumTap(row + xm1, yW);
+                accumTap(row + xp1, yE);
+
+                mergedU16[cIdx] = static_cast<uint16_t>((sumU + (sumW >> 1)) / sumW);
+                mergedV16[cIdx] = static_cast<uint16_t>((sumV + (sumW >> 1)) / sumW);
+            }
+        }
+    });
+
+    // Gentle edge-preserving spatial denoise on merged 16-bit Y (cleans flat dark grain while keeping sharp edges)
+    std::vector<uint16_t> yDenoised16(yCount);
+    const int32_t ySpatialBaseSigma16 = static_cast<int32_t>((4.5f + 3.0f * isoScale) * kScale8To16);
+    const int32_t darkKnee16 = static_cast<int32_t>(60.0f * kScale8To16);
+    const int32_t brightKnee16 = static_cast<int32_t>(140.0f * kScale8To16);
+
+    parallelForRows(0, h, params.maxThreads, [&](int32_t rStart, int32_t rEnd) {
+        for (int32_t y = rStart; y < rEnd; ++y) {
+            const uint16_t* rM1 = y16Buf.data() + static_cast<size_t>(std::max(0, y - 1)) * w;
+            const uint16_t* r0  = y16Buf.data() + static_cast<size_t>(y) * w;
+            const uint16_t* rP1 = y16Buf.data() + static_cast<size_t>(std::min(h - 1, y + 1)) * w;
+            uint16_t* dstRow = yDenoised16.data() + static_cast<size_t>(y) * w;
+
+            for (int32_t x = 0; x < w; ++x) {
+                const int32_t xm1 = std::max(0, x - 1);
+                const int32_t xp1 = std::min(w - 1, x + 1);
+                const int32_t yc = r0[x];
+
+                // Slightly stronger bilateral range in flat dark regions, gentler in bright textured regions
+                int32_t sigma16 = ySpatialBaseSigma16;
+                if (yc < darkKnee16) {
+                    sigma16 = (ySpatialBaseSigma16 * 7) / 5;
+                } else if (yc > brightKnee16) {
+                    sigma16 = (ySpatialBaseSigma16 * 3) / 4;
+                }
+
+                int64_t sum = static_cast<int64_t>(yc) * sigma16 * 2;
+                int64_t sumW = static_cast<int64_t>(sigma16) * 2;
+                auto tap = [&](int32_t v, int32_t sw) {
+                    const int32_t d = std::abs(v - yc);
+                    if (d < sigma16) {
+                        const int64_t wt = static_cast<int64_t>(sigma16 - d) * sw;
+                        sum += static_cast<int64_t>(v) * wt;
+                        sumW += wt;
+                    }
+                };
+                tap(rM1[x], 2);
+                tap(rP1[x], 2);
+                tap(r0[xm1], 2);
+                tap(r0[xp1], 2);
+                tap(rM1[xm1], 1);
+                tap(rM1[xp1], 1);
+                tap(rP1[xm1], 1);
+                tap(rP1[xp1], 1);
+
+                dstRow[x] = static_cast<uint16_t>((sum + (sumW >> 1)) / sumW);
+            }
+        }
+    });
+
+    // Pass B: Base + Detail Decomposition on denoised 16-bit Y
+    // 1. Macro illumination Base for highlight-protecting local tone mapping / shadow lift
+    int32_t gw = 0;
+    int32_t gh = 0;
+    const std::vector<uint16_t> macroBase16 = buildSmoothMacroBase16(yDenoised16, w, h, gw, gh);
+
+    float liftGain = clampF(params.shadowLiftStrength, 0.0f, 1.0f) * 0.50f;
+    if (params.evOffset < -0.25f) {
+        liftGain = std::min(0.45f, liftGain + std::min(0.14f, -params.evOffset * 0.11f));
+    }
+
+    std::vector<uint16_t> shadowLut16(65536);
+    for (int32_t i = 0; i < 65536; ++i) {
+        const float t = static_cast<float>(i) / 65535.0f;
+        const float lifted = t + liftGain * std::sqrt(t) * std::pow(1.0f - t, 2.3f);
+        shadowLut16[i] = static_cast<uint16_t>(clampF(lifted, 0.0f, 1.0f) * 65535.0f + 0.5f);
+    }
+
+    // 2. Halo-free micro-contrast + luma unsharp mask parameters in 16-bit
+    const float detailGain = clampF(params.detailBoost, 0.0f, 1.0f);
+    const int32_t edgeStop16 = static_cast<int32_t>(18.0f * kScale8To16);
+    const int32_t coring16 = static_cast<int32_t>((2.2f + 1.8f * isoScale) * kScale8To16);
+    const int32_t overshootCap16 = static_cast<int32_t>(6.0f * kScale8To16);
+    const int32_t fineGainQ8 = static_cast<int32_t>(detailGain * 256.0f * 0.95f);
+    const int32_t medGainQ8 = static_cast<int32_t>(detailGain * 256.0f * 0.55f);
+    const int32_t shadowDetailFloor16 = static_cast<int32_t>(16.0f * kScale8To16);
+    const int32_t shadowDetailFull16 = static_cast<int32_t>(60.0f * kScale8To16);
+
+    constexpr float kChromaMid16 = 128.0f * (65535.0f / 255.0f);
     constexpr float kInv65535 = 1.0f / 65535.0f;
 
     parallelForRows(0, h, params.maxThreads, [&](int32_t rStart, int32_t rEnd) {
         for (int32_t y = rStart; y < rEnd; ++y) {
-            const size_t yRow = static_cast<size_t>(y) * w;
-            uint8_t* dst = outRgb + yRow * outChannels;
+            const int32_t ym2 = std::max(0, y - 2);
+            const int32_t ym1 = std::max(0, y - 1);
+            const int32_t yp1 = std::min(h - 1, y + 1);
+            const int32_t yp2 = std::min(h - 1, y + 2);
 
-            const float fy = static_cast<float>(y) * 0.5f - 0.25f;
-            const int32_t uy0 = clampI32(static_cast<int32_t>(std::floor(fy)), 0, ch - 1);
+            const uint16_t* rM2 = yDenoised16.data() + static_cast<size_t>(ym2) * w;
+            const uint16_t* rM1 = yDenoised16.data() + static_cast<size_t>(ym1) * w;
+            const uint16_t* r0  = yDenoised16.data() + static_cast<size_t>(y) * w;
+            const uint16_t* rP1 = yDenoised16.data() + static_cast<size_t>(yp1) * w;
+            const uint16_t* rP2 = yDenoised16.data() + static_cast<size_t>(yp2) * w;
+
+            // Macro base bilinear row indices
+            const float gfy = static_cast<float>(y) * 0.125f - 0.5f;
+            const int32_t gy0 = clampI32(static_cast<int32_t>(std::floor(gfy)), 0, gh - 1);
+            const int32_t gy1 = std::min(gh - 1, gy0 + 1);
+            const float gwy1 = clampF(gfy - static_cast<float>(gy0), 0.0f, 1.0f);
+            const float gwy0 = 1.0f - gwy1;
+            const uint16_t* mgRow0 = macroBase16.data() + static_cast<size_t>(gy0) * gw;
+            const uint16_t* mgRow1 = macroBase16.data() + static_cast<size_t>(gy1) * gw;
+
+            // Chroma bilinear row indices
+            const float cfy = static_cast<float>(y) * 0.5f - 0.25f;
+            const int32_t uy0 = clampI32(static_cast<int32_t>(std::floor(cfy)), 0, ch - 1);
             const int32_t uy1 = std::min(ch - 1, uy0 + 1);
-            const float wy1 = clampF(fy - static_cast<float>(uy0), 0.0f, 1.0f);
-            const float wy0 = 1.0f - wy1;
+            const float cwy1 = clampF(cfy - static_cast<float>(uy0), 0.0f, 1.0f);
+            const float cwy0 = 1.0f - cwy1;
             const size_t uvRow0 = static_cast<size_t>(uy0) * cw;
             const size_t uvRow1 = static_cast<size_t>(uy1) * cw;
 
+            uint8_t* dst = outRgb + static_cast<size_t>(y) * w * outChannels;
+
             for (int32_t x = 0; x < w; ++x) {
-                const size_t idx = yRow + x;
-                const float yMerged = static_cast<float>(ref.y[idx]) + deltaY[idx] / (1.0f + weightY[idx]);
-                const int32_t y16Raw = clampI32(static_cast<int32_t>(yMerged * kScale8To16 + 0.5f), 0, 65535);
-                const float yVal = static_cast<float>(shadowLut16[y16Raw]) * kInv65535;
+                const int32_t xm2 = std::max(0, x - 2);
+                const int32_t xm1 = std::max(0, x - 1);
+                const int32_t xp1 = std::min(w - 1, x + 1);
+                const int32_t xp2 = std::min(w - 1, x + 2);
 
-                const float fx = static_cast<float>(x) * 0.5f - 0.25f;
-                const int32_t ux0 = clampI32(static_cast<int32_t>(std::floor(fx)), 0, cw - 1);
+                const int32_t yc = r0[x];
+                const int32_t yN = rM1[x];
+                const int32_t yS = rP1[x];
+                const int32_t yW = r0[xm1];
+                const int32_t yE = r0[xp1];
+                const int32_t yNW = rM1[xm1];
+                const int32_t yNE = rM1[xp1];
+                const int32_t ySW = rP1[xm1];
+                const int32_t ySE = rP1[xp1];
+
+                // Bilateral Base layer (5-tap fine + 5x5 star taps): keeps sharp edges out of Base
+                int64_t bSum = static_cast<int64_t>(yc) * edgeStop16;
+                int64_t bW = edgeStop16;
+                auto addBaseTap = [&](int32_t val, int32_t spatialWeight) {
+                    const int32_t diff = std::abs(val - yc);
+                    if (diff < edgeStop16) {
+                        const int64_t wt = static_cast<int64_t>(edgeStop16 - diff) * spatialWeight;
+                        bSum += static_cast<int64_t>(val) * wt;
+                        bW += wt;
+                    }
+                };
+                addBaseTap(yN, 2);
+                addBaseTap(yS, 2);
+                addBaseTap(yW, 2);
+                addBaseTap(yE, 2);
+                addBaseTap(yNW, 1);
+                addBaseTap(yNE, 1);
+                addBaseTap(ySW, 1);
+                addBaseTap(ySE, 1);
+                addBaseTap(rM2[x], 1);
+                addBaseTap(rP2[x], 1);
+                addBaseTap(r0[xm2], 1);
+                addBaseTap(r0[xp2], 1);
+
+                const int32_t baseBilateral = static_cast<int32_t>((bSum + (bW >> 1)) / bW);
+
+                // Fine 3x3 Gaussian detail + edge-aware 5x5 micro-contrast detail
+                const int32_t blur3 = (yc * 4 + (yN + yS + yW + yE) * 2 + (yNW + yNE + ySW + ySE) + 8) >> 4;
+                const int32_t fineDetail = yc - blur3;
+                const int32_t medDetail = yc - baseBilateral;
+
+                // Local illumination Base tone-map: lift Base softly in dark regions while protecting highlights
+                const float gfx = static_cast<float>(x) * 0.125f - 0.5f;
+                const int32_t gx0 = clampI32(static_cast<int32_t>(std::floor(gfx)), 0, gw - 1);
+                const int32_t gx1 = std::min(gw - 1, gx0 + 1);
+                const float gwx1 = clampF(gfx - static_cast<float>(gx0), 0.0f, 1.0f);
+                const float gwx0 = 1.0f - gwx1;
+                const float localIllum16 =
+                    (gwx0 * gwy0) * mgRow0[gx0] + (gwx1 * gwy0) * mgRow0[gx1] +
+                    (gwx0 * gwy1) * mgRow1[gx0] + (gwx1 * gwy1) * mgRow1[gx1];
+
+                // Blend 70% global tone-mapped base + 30% local-illumination gain (gentle local shadow lift)
+                const int32_t globalLifted = shadowLut16[baseBilateral];
+                const int32_t localIdx = clampI32(static_cast<int32_t>(localIllum16 + 0.5f), 0, 65535);
+                const int32_t localGainNum = shadowLut16[localIdx];
+                int32_t liftedBase = globalLifted;
+                if (localIdx > 256 && localGainNum > localIdx) {
+                    const int64_t scaled = (static_cast<int64_t>(baseBilateral) * localGainNum) / localIdx;
+                    const int32_t localLifted = clampI32(static_cast<int32_t>(scaled), 0, 65535);
+                    liftedBase = (globalLifted * 7 + localLifted * 3 + 5) / 10;
+                }
+
+                // Detail protection in deep shadows (attenuate below Y=60) & clipped highlights + ISO coring
+                int32_t toneScaleQ8 = 256;
+                if (yc <= shadowDetailFloor16) {
+                    toneScaleQ8 = 0;
+                } else if (yc < shadowDetailFull16) {
+                    toneScaleQ8 = ((yc - shadowDetailFloor16) * 256) / (shadowDetailFull16 - shadowDetailFloor16);
+                } else if (yc > 58000) {
+                    toneScaleQ8 = std::max(0, ((65535 - yc) * 256) / 7535);
+                }
+
+                int32_t detailBoost16 = 0;
+                const int32_t absFine = std::abs(fineDetail);
+                if (absFine > coring16) {
+                    const int32_t cored = (fineDetail > 0) ? (fineDetail - coring16) : (fineDetail + coring16);
+                    detailBoost16 += ((cored * fineGainQ8) >> 8);
+                }
+                const int32_t absMed = std::abs(medDetail);
+                if (absMed > coring16) {
+                    const int32_t cored = (medDetail > 0) ? (medDetail - coring16) : (medDetail + coring16);
+                    detailBoost16 += ((cored * medGainQ8) >> 8);
+                }
+                detailBoost16 = (detailBoost16 * toneScaleQ8) >> 8;
+
+                // Recombine lifted Base + boosted Detail, clamped to local neighborhood min/max (zero ringing)
+                const int32_t baseShift = liftedBase - baseBilateral;
+                int32_t nMin = std::min({yc, yN, yS, yW, yE, yNW, yNE, ySW, ySE});
+                int32_t nMax = std::max({yc, yN, yS, yW, yE, yNW, yNE, ySW, ySE});
+                const int32_t clampLo = std::max(0, nMin + baseShift - overshootCap16);
+                const int32_t clampHi = std::min(65535, nMax + baseShift + overshootCap16);
+
+                const int32_t finalY16 = clampI32(liftedBase + medDetail + detailBoost16, clampLo, clampHi);
+                const float yVal = static_cast<float>(finalY16) * kInv65535;
+
+                // Bilinear upsample of edge-cleaned 16-bit chroma
+                const float cfx = static_cast<float>(x) * 0.5f - 0.25f;
+                const int32_t ux0 = clampI32(static_cast<int32_t>(std::floor(cfx)), 0, cw - 1);
                 const int32_t ux1 = std::min(cw - 1, ux0 + 1);
-                const float wx1 = clampF(fx - static_cast<float>(ux0), 0.0f, 1.0f);
-                const float wx0 = 1.0f - wx1;
+                const float cwx1 = clampF(cfx - static_cast<float>(ux0), 0.0f, 1.0f);
+                const float cwx0 = 1.0f - cwx1;
 
-                const float w00 = wx0 * wy0;
-                const float w10 = wx1 * wy0;
-                const float w01 = wx0 * wy1;
-                const float w11 = wx1 * wy1;
+                const float w00 = cwx0 * cwy0;
+                const float w10 = cwx1 * cwy0;
+                const float w01 = cwx0 * cwy1;
+                const float w11 = cwx1 * cwy1;
 
                 const float u16 = w00 * mergedU16[uvRow0 + ux0] + w10 * mergedU16[uvRow0 + ux1] +
                                   w01 * mergedU16[uvRow1 + ux0] + w11 * mergedU16[uvRow1 + ux1];
@@ -661,7 +965,6 @@ bool mergeBurstToRgb(const std::vector<YuvFrameView>& frames,
                 const float cb = (u16 - kChromaMid16) * kInv65535;
                 const float cr = (v16 - kChromaMid16) * kInv65535;
 
-                // Full-range BT.601 YUV -> RGB
                 const float rf = yVal + 1.402f * cr;
                 const float gf = yVal - 0.344136f * cb - 0.714136f * cr;
                 const float bf = yVal + 1.772f * cb;

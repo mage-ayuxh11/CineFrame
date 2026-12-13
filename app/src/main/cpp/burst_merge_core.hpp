@@ -15,7 +15,8 @@ struct YuvFrameView {
 
 struct BurstMergeParams {
     int32_t iso = 100;
-    float shadowLiftStrength = 0.25f;  // 0..1 soft 16-bit shadow lift (highlights protected)
+    float shadowLiftStrength = 0.25f;  // 0..1 soft 16-bit shadow lift on Base layer (highlights protected)
+    float detailBoost = 0.45f;         // 0..1 halo-free micro-contrast & unsharp boost on Detail layer
     float evOffset = 0.0f;             // Negative if burst captured under-exposed (e.g. -1 EV)
     int32_t maxThreads = 4;
 };

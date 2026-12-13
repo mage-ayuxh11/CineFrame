@@ -33,6 +33,7 @@ import com.cineframe.camera.processing.ColorGradeEngine
 import com.cineframe.camera.processing.ColorGradeParams
 import com.cineframe.camera.processing.CubeLutData
 import com.cineframe.camera.processing.FrameExportStyle
+import com.cineframe.camera.processing.YuvBurstDenoiser
 import com.cineframe.camera.storage.SavedPhoto
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -1378,30 +1379,98 @@ class Camera2Controller(
 
         ioExecutor.execute {
             try {
-                // Step 2: select sharpest among the first 3 frames (or all if fewer arrived) by Y Laplacian variance
+                val frameCount = framesToProcess.size
+                val baseLabel = burst.cubeLut?.name ?: burst.grade.name
+                val canMerge = !fallbackSingle && queued <= 2
+
+                if (burst.debugSaveFrames) {
+                    val variances = DoubleArray(frameCount)
+                    var dbgRef = 0
+                    var bestV = -1.0
+                    for (i in 0 until minOf(3, frameCount)) {
+                        val v = computeYuvLaplacianVariance(framesToProcess[i].frame)
+                        variances[i] = v
+                        if (v > bestV) {
+                            bestV = v
+                            dbgRef = i
+                        }
+                    }
+                    dumpBurstDebugFrames(burst, framesToProcess, variances, dbgRef)
+                }
+
+                if (canMerge) {
+                    val yPlanes = Array(frameCount) { framesToProcess[it].frame.yBuffer }
+                    val uPlanes = Array(frameCount) { framesToProcess[it].frame.uBuffer }
+                    val vPlanes = Array(frameCount) { framesToProcess[it].frame.vBuffer }
+                    val iso = framesToProcess.firstNotNullOfOrNull {
+                        it.result?.get(CaptureResult.SENSOR_SENSITIVITY)
+                    } ?: burst.preBurstIso ?: 100
+                    val evOffset = burst.burstEvIndex * evStep
+
+                    val t0 = SystemClock.uptimeMillis()
+                    val merged = YuvBurstDenoiser.mergeBurst(
+                        yPlanes = yPlanes,
+                        uPlanes = uPlanes,
+                        vPlanes = vPlanes,
+                        width = framesToProcess[0].frame.width,
+                        height = framesToProcess[0].frame.height,
+                        iso = iso,
+                        shadowLiftStrength = 0.25f,
+                        evOffset = evOffset
+                    )
+                    val mergeMs = SystemClock.uptimeMillis() - t0
+
+                    if (merged != null) {
+                        val refResult = framesToProcess.getOrNull(merged.refIndex)?.result
+                        if (framesToProcess is MutableList) {
+                            framesToProcess.clear()
+                        }
+                        val saved = ColorGradeEngine.gradeAndSaveBitmap(
+                            context = context,
+                            bitmap = merged.bitmap,
+                            grade = burst.grade,
+                            cubeLut = burst.cubeLut,
+                            frameStyle = burst.frameStyle,
+                            jpegQuality = 97,
+                            populateExif = { exif ->
+                                populateExifFromCaptureResult(exif, refResult, burst)
+                            }
+                        )
+                        val totalMs = SystemClock.uptimeMillis() - t0
+                        Log.i(
+                            BURST_TAG,
+                            String.format(
+                                Locale.US,
+                                "burst#%d merged %dF merge=%dms total=%dms refIdx=%d meanW=%.3f rej=%.1f%% saved=%s (%dKB)",
+                                burst.burstId,
+                                frameCount,
+                                mergeMs,
+                                totalMs,
+                                merged.refIndex,
+                                merged.meanTileWeight,
+                                merged.rejectedTileFraction * 100.0,
+                                saved.fileName,
+                                saved.sizeKb
+                            )
+                        )
+                        onPhotoSaved(saved, "$baseLabel (${frameCount}F)")
+                        return@execute
+                    }
+                    Log.w(BURST_TAG, "burst#${burst.burstId} native merge failed; falling back to sharpest single frame")
+                }
+
+                // Fallback (< 3 frames, queue busy, or native merge failure): save sharpest single frame
                 val candidates = framesToProcess.take(3)
                 var refIdx = 0
                 var bestVar = -1.0
-                val variances = DoubleArray(framesToProcess.size)
                 for (i in candidates.indices) {
                     val v = computeYuvLaplacianVariance(candidates[i].frame)
-                    variances[i] = v
                     if (v > bestVar) {
                         bestVar = v
                         refIdx = i
                     }
                 }
-                Log.i(
-                    BURST_TAG,
-                    "burst#${burst.burstId} sharpness=${variances.take(candidates.size).joinToString(",") { String.format(Locale.US, "%.1f", it) }} refIdx=$refIdx"
-                )
-
-                if (burst.debugSaveFrames) {
-                    dumpBurstDebugFrames(burst, framesToProcess, variances, refIdx)
-                }
-
                 val refMatched = framesToProcess[refIdx]
-                val frameCount = framesToProcess.size
                 if (framesToProcess is MutableList) {
                     framesToProcess.clear()
                 }
@@ -1411,7 +1480,6 @@ class Camera2Controller(
                     burst = burst
                 )
 
-                // Release direct frame references before CPU grading/IO
                 val saved = ColorGradeEngine.gradeAndSave(
                     context = context,
                     jpegBytes = jpegBytes,
@@ -1419,9 +1487,8 @@ class Camera2Controller(
                     cubeLut = burst.cubeLut,
                     frameStyle = burst.frameStyle
                 )
-                val baseLabel = burst.cubeLut?.name ?: burst.grade.name
                 val tag = if (fallbackSingle) "$baseLabel (1/$frameCount)" else "$baseLabel (ref#$refIdx)"
-                Log.i(BURST_TAG, "burst#${burst.burstId} saved ${saved.fileName} (${saved.sizeKb}KB) refIdx=$refIdx")
+                Log.i(BURST_TAG, "burst#${burst.burstId} fallback saved ${saved.fileName} (${saved.sizeKb}KB) refIdx=$refIdx")
                 onPhotoSaved(saved, tag)
             } catch (e: Exception) {
                 Log.e(BURST_TAG, "burst#${burst.burstId} save failed: ${e.message}", e)
@@ -1535,57 +1602,65 @@ class Camera2Controller(
     ) {
         try {
             val exif = ExifInterface(file)
-            val exifOrientation = when (burst.jpegOrientation) {
-                90 -> ExifInterface.ORIENTATION_ROTATE_90
-                180 -> ExifInterface.ORIENTATION_ROTATE_180
-                270 -> ExifInterface.ORIENTATION_ROTATE_270
-                else -> ExifInterface.ORIENTATION_NORMAL
-            }
-            exif.setAttribute(ExifInterface.TAG_ORIENTATION, exifOrientation.toString())
-            exif.setAttribute(ExifInterface.TAG_MAKE, Build.MANUFACTURER)
-            exif.setAttribute(ExifInterface.TAG_MODEL, Build.MODEL)
-            val nowStr = SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US).format(Date())
-            exif.setAttribute(ExifInterface.TAG_DATETIME, nowStr)
-            exif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, nowStr)
-            exif.setAttribute(ExifInterface.TAG_DATETIME_DIGITIZED, nowStr)
-
-            val chars = burst.characteristics
-            val aperture = result?.get(CaptureResult.LENS_APERTURE)
-                ?: chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)?.firstOrNull()
-            if (aperture != null && aperture > 0f) {
-                exif.setAttribute(ExifInterface.TAG_F_NUMBER, "${(aperture * 100f).roundToInt()}/100")
-            }
-
-            val focal = result?.get(CaptureResult.LENS_FOCAL_LENGTH)
-                ?: chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()
-            if (focal != null && focal > 0f) {
-                exif.setAttribute(ExifInterface.TAG_FOCAL_LENGTH, "${(focal * 1000f).roundToInt()}/1000")
-            }
-            computeEquiv35mm(chars)?.let { eq35 ->
-                exif.setAttribute(ExifInterface.TAG_FOCAL_LENGTH_IN_35MM_FILM, eq35.toString())
-            }
-
-            val expNs = result?.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: burst.preBurstExpNs
-            if (expNs != null && expNs > 0L) {
-                val sec = expNs / 1_000_000_000.0
-                exif.setAttribute(ExifInterface.TAG_EXPOSURE_TIME, String.format(Locale.US, "%.8f", sec))
-            }
-
-            val iso = result?.get(CaptureResult.SENSOR_SENSITIVITY) ?: burst.preBurstIso
-            if (iso != null && iso > 0) {
-                exif.setAttribute(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY, iso.toString())
-            }
-
-            val evBias = burst.burstEvIndex * evStep
-            exif.setAttribute(ExifInterface.TAG_EXPOSURE_BIAS_VALUE, "${(evBias * 100f).roundToInt()}/100")
-            exif.setAttribute(
-                ExifInterface.TAG_WHITE_BALANCE,
-                if (proConfig.wbPreset == WhiteBalancePreset.AUTO) "0" else "1"
-            )
+            populateExifFromCaptureResult(exif, result, burst)
             exif.saveAttributes()
         } catch (e: Exception) {
             Log.w(BURST_TAG, "writeExif failed: ${e.message}")
         }
+    }
+
+    private fun populateExifFromCaptureResult(
+        exif: ExifInterface,
+        result: TotalCaptureResult?,
+        burst: BurstCaptureSession
+    ) {
+        val exifOrientation = when (burst.jpegOrientation) {
+            90 -> ExifInterface.ORIENTATION_ROTATE_90
+            180 -> ExifInterface.ORIENTATION_ROTATE_180
+            270 -> ExifInterface.ORIENTATION_ROTATE_270
+            else -> ExifInterface.ORIENTATION_NORMAL
+        }
+        exif.setAttribute(ExifInterface.TAG_ORIENTATION, exifOrientation.toString())
+        exif.setAttribute(ExifInterface.TAG_MAKE, Build.MANUFACTURER)
+        exif.setAttribute(ExifInterface.TAG_MODEL, Build.MODEL)
+        val nowStr = SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US).format(Date())
+        exif.setAttribute(ExifInterface.TAG_DATETIME, nowStr)
+        exif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, nowStr)
+        exif.setAttribute(ExifInterface.TAG_DATETIME_DIGITIZED, nowStr)
+
+        val chars = burst.characteristics
+        val aperture = result?.get(CaptureResult.LENS_APERTURE)
+            ?: chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)?.firstOrNull()
+        if (aperture != null && aperture > 0f) {
+            exif.setAttribute(ExifInterface.TAG_F_NUMBER, String.format(Locale.US, "%.2f", aperture))
+        }
+
+        val focal = result?.get(CaptureResult.LENS_FOCAL_LENGTH)
+            ?: chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()
+        if (focal != null && focal > 0f) {
+            exif.setAttribute(ExifInterface.TAG_FOCAL_LENGTH, "${(focal * 1000f).roundToInt()}/1000")
+        }
+        computeEquiv35mm(chars)?.let { eq35 ->
+            exif.setAttribute(ExifInterface.TAG_FOCAL_LENGTH_IN_35MM_FILM, eq35.toString())
+        }
+
+        val expNs = result?.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: burst.preBurstExpNs
+        if (expNs != null && expNs > 0L) {
+            val sec = expNs / 1_000_000_000.0
+            exif.setAttribute(ExifInterface.TAG_EXPOSURE_TIME, String.format(Locale.US, "%.8f", sec))
+        }
+
+        val iso = result?.get(CaptureResult.SENSOR_SENSITIVITY) ?: burst.preBurstIso
+        if (iso != null && iso > 0) {
+            exif.setAttribute(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY, iso.toString())
+        }
+
+        val evBias = burst.burstEvIndex * evStep
+        exif.setAttribute(ExifInterface.TAG_EXPOSURE_BIAS_VALUE, "${(evBias * 100f).roundToInt()}/100")
+        exif.setAttribute(
+            ExifInterface.TAG_WHITE_BALANCE,
+            if (proConfig.wbPreset == WhiteBalancePreset.AUTO) "0" else "1"
+        )
     }
 
     private fun dumpBurstDebugFrames(
@@ -1938,7 +2013,7 @@ class Camera2Controller(
             builder.set(CaptureRequest.HOT_PIXEL_MODE, CameraMetadata.HOT_PIXEL_MODE_HIGH_QUALITY)
         }
 
-        // Spec 5.2: Edge mode OFF if available; NR starts with FAST or MINIMAL for multi-frame merge
+        // Edge OFF + NR MINIMAL (basic sensor cleanup without oil-painting), falling back to OFF
         val edgeModes = chars.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES) ?: IntArray(0)
         when {
             CameraMetadata.EDGE_MODE_OFF in edgeModes ->
@@ -1949,10 +2024,12 @@ class Camera2Controller(
 
         val nrModes = chars.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES) ?: IntArray(0)
         when {
-            CameraMetadata.NOISE_REDUCTION_MODE_FAST in nrModes ->
-                builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_FAST)
             CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL in nrModes ->
                 builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL)
+            CameraMetadata.NOISE_REDUCTION_MODE_OFF in nrModes ->
+                builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_OFF)
+            CameraMetadata.NOISE_REDUCTION_MODE_FAST in nrModes ->
+                builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_FAST)
             CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY in nrModes ->
                 builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY)
         }

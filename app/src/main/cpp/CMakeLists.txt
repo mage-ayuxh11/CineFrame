@@ -11,3 +11,10 @@ add_library(
     burst_merge_core.cpp
     burst_merge_jni.cpp
 )
+
+find_library(jnigraphics-lib jnigraphics)
+target_link_libraries(
+    cineframe_native
+    PRIVATE
+    ${jnigraphics-lib}
+)

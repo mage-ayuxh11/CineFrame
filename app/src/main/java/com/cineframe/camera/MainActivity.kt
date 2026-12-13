@@ -363,7 +363,7 @@ private fun LiveCameraScreen(
 
     LaunchedEffect(shutterFlash) {
         if (shutterFlash) {
-            delay(85L)
+            delay(120L)
             shutterFlash = false
         }
     }
@@ -566,16 +566,17 @@ private fun LiveCameraScreen(
             }
         }
 
-        // Shutter Flash
+        // Shutter Flash (immediate blackout + border pulse on tap)
         AnimatedVisibility(
             visible = shutterFlash,
-            enter = fadeIn(tween(25)),
-            exit = fadeOut(tween(110))
+            enter = fadeIn(tween(20)),
+            exit = fadeOut(tween(130))
         ) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Color(0x55000000))
+                    .background(Color(0xAA000000))
+                    .border(2.dp, Color(0xCCFFFFFF))
             )
         }
 
@@ -1099,6 +1100,7 @@ private fun LiveCameraScreen(
                         }
 
                         val shutterRingColor = when {
+                            camState.isCapturing -> Color(0xFFFFB300)
                             coachMode == CoachMode.AUTO -> Color(0xFF4ADE80)
                             !activeGrade.isIdentity() || activeCubeLut != null || frameStyle != FrameExportStyle.OFF -> Color(0xFFFFB300)
                             else -> Color.White
@@ -1119,8 +1121,17 @@ private fun LiveCameraScreen(
                                         cubeLut = activeCubeLut,
                                         frameStyle = frameStyle
                                     )
-                                }
-                        )
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (camState.isCapturing) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(30.dp),
+                                    color = Color.Black,
+                                    strokeWidth = 2.5.dp
+                                )
+                            }
+                        }
 
                         Box(
                             modifier = Modifier
