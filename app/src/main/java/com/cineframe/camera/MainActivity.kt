@@ -2,6 +2,7 @@ package com.cineframe.camera
 
 import android.Manifest
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.graphics.SurfaceTexture
 import android.os.Build
@@ -66,12 +67,15 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.cineframe.camera.core.ActiveCameraState
 import com.cineframe.camera.core.AutoFrameCoach
+import com.cineframe.camera.core.AutoShutterState
 import com.cineframe.camera.core.Camera2Controller
 import com.cineframe.camera.core.CoachMode
 import com.cineframe.camera.core.DeviceCapabilityProfiler
 import com.cineframe.camera.core.DeviceProfile
 import com.cineframe.camera.core.FramingTelemetry
 import com.cineframe.camera.core.ProCaptureConfig
+import com.cineframe.camera.core.SceneryAnalysis
+import com.cineframe.camera.core.SmartSceneryAnalyzer
 import com.cineframe.camera.core.WhiteBalancePreset
 import com.cineframe.camera.processing.ColorGradeEngine
 import com.cineframe.camera.processing.CubeLutData
@@ -210,9 +214,11 @@ private fun LiveCameraScreen(
     // Auto-Framing Coach State (Default: GUIDE ON so you immediately see the live horizon level)
     var coachMode by remember { mutableStateOf(CoachMode.GUIDE) }
     var telemetry by remember { mutableStateOf(FramingTelemetry()) }
-    var autoHoldProgress by remember { mutableFloatStateOf(0f) }
-    var lastAutoShotMs by remember { mutableLongStateOf(0L) }
+    var sceneryAnalysis by remember { mutableStateOf(SceneryAnalysis()) }
     var wasLevel by remember { mutableStateOf(false) }
+    val isDebuggable = remember(activity) {
+        (activity.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+    }
 
     // Tucked-away TUNE Drawer State
     var showTuneDrawer by remember { mutableStateOf(false) }
@@ -290,17 +296,49 @@ private fun LiveCameraScreen(
         )
     }
 
-    // Hardware Horizon & Stability Sensor Coach
-    DisposableEffect(activity, coachMode) {
+    val latestGrade by rememberUpdatedState(activeGrade)
+    val latestCubeLut by rememberUpdatedState(activeCubeLut)
+    val latestFrameStyle by rememberUpdatedState(frameStyle)
+
+    val sceneryAnalyzer = remember(activity) {
+        SmartSceneryAnalyzer(
+            context = activity,
+            onAnalysisUpdated = { updated ->
+                activity.runOnUiThread { sceneryAnalysis = updated }
+            },
+            onAutoShutterFire = {
+                activity.runOnUiThread {
+                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                    shutterFlash = true
+                    controller.capturePhoto(
+                        grade = latestGrade,
+                        cubeLut = latestCubeLut,
+                        frameStyle = latestFrameStyle
+                    )
+                }
+            }
+        )
+    }
+
+    DisposableEffect(sceneryAnalyzer) {
+        onDispose { sceneryAnalyzer.release() }
+    }
+
+    // Visual-only Horizon Coach + SmartSceneryAnalyzer Lifecycle
+    DisposableEffect(activity, coachMode, sceneryAnalyzer) {
         if (coachMode == CoachMode.OFF) {
-            autoHoldProgress = 0f
+            sceneryAnalyzer.stop()
             onDispose {}
         } else {
             val coach = AutoFrameCoach(activity) { updated ->
                 activity.runOnUiThread { telemetry = updated }
             }
             coach.start()
-            onDispose { coach.stop() }
+            sceneryAnalyzer.start()
+            onDispose {
+                coach.stop()
+                sceneryAnalyzer.stop()
+            }
         }
     }
 
@@ -312,30 +350,29 @@ private fun LiveCameraScreen(
         wasLevel = telemetry.isLevel
     }
 
-    // Auto-Shutter Engine: fires cleanly after holding level & steady for ~0.6s in AUTO mode
-    LaunchedEffect(coachMode, showTuneDrawer, showProfiler) {
-        if (coachMode != CoachMode.AUTO || showTuneDrawer || showProfiler) {
-            autoHoldProgress = 0f
-            return@LaunchedEffect
-        }
-        while (true) {
-            delay(40L)
-            val now = SystemClock.uptimeMillis()
-            val coolingDown = (now - lastAutoShotMs) < 2600L
-            if (!coolingDown && !camState.isCapturing && camState.status == "LIVE" && telemetry.isLevel && telemetry.isSteady) {
-                val next = (autoHoldProgress + 0.068f).coerceAtMost(1f)
-                autoHoldProgress = next
-                if (next >= 1f) {
-                    lastAutoShotMs = now
-                    autoHoldProgress = 0f
-                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                    shutterFlash = true
-                    controller.capturePhoto(grade = activeGrade, cubeLut = activeCubeLut, frameStyle = frameStyle)
-                }
-            } else {
-                autoHoldProgress = (autoHoldProgress - 0.14f).coerceAtLeast(0f)
-            }
-        }
+    // Sync SmartSceneryAnalyzer auto-shutter mode & capture blockers (SPEC §5.4)
+    LaunchedEffect(coachMode, sceneryAnalyzer) {
+        sceneryAnalyzer.setAutoShutterEnabled(coachMode == CoachMode.AUTO)
+    }
+
+    LaunchedEffect(
+        focusPoint,
+        camState.aeAfLocked,
+        camState.isCapturing,
+        camState.isMerging,
+        camState.status,
+        showTuneDrawer,
+        showProfiler,
+        sceneryAnalyzer
+    ) {
+        val isFocusing = focusPoint != null && !camState.aeAfLocked
+        val blocked = isFocusing ||
+            camState.isCapturing ||
+            camState.isMerging ||
+            showTuneDrawer ||
+            showProfiler ||
+            camState.status != "LIVE"
+        sceneryAnalyzer.setCaptureBlocked(blocked)
     }
 
     // Push live look & optional assist overlay to OpenGL
@@ -370,6 +407,7 @@ private fun LiveCameraScreen(
             if (histVisible) { hist -> activity.runOnUiThread { liveHistogram = hist } } else null
         )
         view.setOnReadbackFrameListener { frame, onDone ->
+            var delegated = false
             try {
                 val flag = activity.getExternalFilesDir(null)?.let { File(it, "debug_readback") }
                 if (flag != null && flag.exists()) {
@@ -393,8 +431,14 @@ private fun LiveCameraScreen(
                         Log.i("CineGL", "saved upright readback ${frame.width}x${frame.height} -> ${ppm.absolutePath}")
                     }
                 }
+                if (coachMode != CoachMode.OFF) {
+                    delegated = true
+                    sceneryAnalyzer.analyzeFrame(frame, onDone)
+                }
             } finally {
-                onDone()
+                if (!delegated) {
+                    onDone()
+                }
             }
         }
     }
@@ -450,6 +494,7 @@ private fun LiveCameraScreen(
         selectedZoomPreset = targetZoom
         isPinching = false
         focusPoint = null
+        sceneryAnalyzer.resetSceneHistory()
         if (backLenses.any { it.cameraId == targetId }) lastBackLensId = targetId
 
         if (latestSurfaceTexture == null) return
@@ -573,13 +618,12 @@ private fun LiveCameraScreen(
             }
         )
 
-        // Minimal Composition Grid + Live Horizon / Flat-Lay Auto-Framing Coach
+        // Minimal Composition Grid + Visual-Only Horizon / Flat-Lay Level
         FramingCoachOverlay(
             showGrid = showGrid,
             frameStyle = frameStyle,
             coachMode = coachMode,
             telemetry = telemetry,
-            autoProgress = autoHoldProgress,
             modifier = Modifier.fillMaxSize()
         )
 
@@ -695,8 +739,8 @@ private fun LiveCameraScreen(
                                 coachMode = vals[(vals.indexOf(coachMode) + 1) % vals.size]
                                 toastMessage = when (coachMode) {
                                     CoachMode.OFF -> "Framing Coach OFF"
-                                    CoachMode.GUIDE -> "Horizon Coach ON"
-                                    CoachMode.AUTO -> "AUTO SHOT: Hold level & steady"
+                                    CoachMode.GUIDE -> "Smart Coach ON"
+                                    CoachMode.AUTO -> "AUTO SHOT: Frame >=70 & hold 1.5s"
                                 }
                             }
                     ) {
@@ -787,9 +831,27 @@ private fun LiveCameraScreen(
                         .padding(bottom = 18.dp, start = 16.dp, end = 16.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    // Live Coach Hint Pill (only when Coach active & drawer closed)
-                    if (coachMode != CoachMode.OFF && !showTuneDrawer && telemetry.hint.isNotEmpty()) {
-                        val ready = telemetry.isLevel && telemetry.isSteady
+                    // Live SmartSceneryAnalyzer Hint + 0-100 Score Pill
+                    if (coachMode != CoachMode.OFF && !showTuneDrawer) {
+                        val arming = sceneryAnalysis.state == AutoShutterState.ARMING && sceneryAnalysis.isSteady
+                        val highScore = sceneryAnalysis.totalScore >= 70 && !sceneryAnalysis.hasCutFace
+                        val ready = arming || (highScore && sceneryAnalysis.isSteady)
+                        val hintText = when {
+                            sceneryAnalysis.hint.isNotEmpty() -> sceneryAnalysis.hint
+                            highScore -> if (sceneryAnalysis.isSteady) "Ready" else "Hold steady"
+                            telemetry.hint.isNotEmpty() -> telemetry.hint
+                            else -> "Scanning..."
+                        }
+                        val b = sceneryAnalysis.breakdown
+                        val debugTag = if (isDebuggable) {
+                            val scenePart = if (sceneryAnalysis.sceneLabel.isNotEmpty()) {
+                                " ${sceneryAnalysis.sceneLabel.take(10)}"
+                            } else ""
+                            val sensorTag = if (sceneryAnalysis.usesGyroscope) "G" else "A"
+                            "  [${sceneryAnalysis.totalScore} C${b.composition} S${b.sharpness} E${b.exposure} L${b.level} $sensorTag$scenePart]"
+                        } else {
+                            "  ${sceneryAnalysis.totalScore}"
+                        }
                         Surface(
                             color = if (ready) Color(0xCC122818) else Color(0xBB101014),
                             shape = RoundedCornerShape(14.dp),
@@ -801,13 +863,8 @@ private fun LiveCameraScreen(
                                     RoundedCornerShape(14.dp)
                                 )
                         ) {
-                            val degTag = if (!telemetry.isFlatLay && !telemetry.isLevel) {
-                                String.format(Locale.US, "  %+.0f°", telemetry.rollErrorDeg)
-                            } else {
-                                ""
-                            }
                             Text(
-                                text = "${telemetry.hint}$degTag",
+                                text = "$hintText$debugTag",
                                 color = if (ready) Color(0xFF4ADE80) else Color(0xFFFFB300),
                                 fontFamily = FontFamily.Monospace,
                                 fontWeight = FontWeight.Bold,
@@ -1171,29 +1228,53 @@ private fun LiveCameraScreen(
                         }
                         Box(
                             modifier = Modifier
-                                .size(76.dp)
-                                .scale(shutterScale)
-                                .border(3.5.dp, shutterRingColor, CircleShape)
-                                .padding(6.dp)
-                                .clip(CircleShape)
-                                .background(if (camState.isCapturing) shutterRingColor else Color.White)
-                                .clickable(enabled = !camState.isCapturing) {
-                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    shutterFlash = true
-                                    controller.capturePhoto(
-                                        grade = activeGrade,
-                                        cubeLut = activeCubeLut,
-                                        frameStyle = frameStyle
-                                    )
-                                },
+                                .size(86.dp)
+                                .scale(shutterScale),
                             contentAlignment = Alignment.Center
                         ) {
-                            if (camState.isCapturing) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(30.dp),
-                                    color = Color.Black,
-                                    strokeWidth = 2.5.dp
-                                )
+                            if (coachMode == CoachMode.AUTO && sceneryAnalysis.armProgress > 0.01f) {
+                                Canvas(modifier = Modifier.fillMaxSize()) {
+                                    drawArc(
+                                        color = Color(0x334ADE80),
+                                        startAngle = 0f,
+                                        sweepAngle = 360f,
+                                        useCenter = false,
+                                        style = Stroke(width = 4.dp.toPx(), cap = StrokeCap.Round)
+                                    )
+                                    drawArc(
+                                        color = Color(0xFF4ADE80),
+                                        startAngle = -90f,
+                                        sweepAngle = 360f * sceneryAnalysis.armProgress,
+                                        useCenter = false,
+                                        style = Stroke(width = 4.dp.toPx(), cap = StrokeCap.Round)
+                                    )
+                                }
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .size(76.dp)
+                                    .border(3.5.dp, shutterRingColor, CircleShape)
+                                    .padding(6.dp)
+                                    .clip(CircleShape)
+                                    .background(if (camState.isCapturing) shutterRingColor else Color.White)
+                                    .clickable(enabled = !camState.isCapturing) {
+                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        shutterFlash = true
+                                        controller.capturePhoto(
+                                            grade = activeGrade,
+                                            cubeLut = activeCubeLut,
+                                            frameStyle = frameStyle
+                                        )
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (camState.isCapturing) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(30.dp),
+                                        color = Color.Black,
+                                        strokeWidth = 2.5.dp
+                                    )
+                                }
                             }
                         }
 
@@ -1235,7 +1316,6 @@ private fun FramingCoachOverlay(
     frameStyle: FrameExportStyle,
     coachMode: CoachMode,
     telemetry: FramingTelemetry,
-    autoProgress: Float,
     modifier: Modifier = Modifier
 ) {
     Canvas(modifier = modifier) {
@@ -1288,7 +1368,7 @@ private fun FramingCoachOverlay(
                 drawLine(Color(0x88FFFFFF), Offset(cx - 72f, cy), Offset(cx - 48f, cy), strokeWidth = 2.2f, cap = StrokeCap.Round)
                 drawLine(Color(0x88FFFFFF), Offset(cx + 48f, cy), Offset(cx + 72f, cy), strokeWidth = 2.2f, cap = StrokeCap.Round)
 
-                // Live Rotating Horizon Line
+                // Live Rotating Horizon Line (visual-only)
                 rotate(degrees = telemetry.rollErrorDeg, pivot = Offset(cx, cy)) {
                     drawLine(
                         color = levelColor,
@@ -1298,20 +1378,6 @@ private fun FramingCoachOverlay(
                         cap = StrokeCap.Round
                     )
                 }
-            }
-
-            // Auto-Shutter Progress Ring (fills cleanly when level + steady in AUTO mode)
-            if (coachMode == CoachMode.AUTO && autoProgress > 0.01f) {
-                val ringRadius = 56f
-                drawArc(
-                    color = Color(0xFF4ADE80),
-                    startAngle = -90f,
-                    sweepAngle = 360f * autoProgress,
-                    useCenter = false,
-                    topLeft = Offset(cx - ringRadius, cy - ringRadius),
-                    size = Size(ringRadius * 2f, ringRadius * 2f),
-                    style = Stroke(width = 4.5f, cap = StrokeCap.Round)
-                )
             }
         }
     }
